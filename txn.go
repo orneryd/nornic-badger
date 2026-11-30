@@ -466,7 +466,8 @@ func (txn *Txn) Get(key []byte) (item *Item, rerr error) {
 		txn.addReadKey(key)
 	}
 
-	seek := y.KeyWithTs(key, txn.readTs)
+	var seekStorage [96]byte
+	seek := y.AppendKeyWithTs(seekStorage[:0], key, txn.readTs)
 	vs, err := txn.db.get(seek)
 	if err != nil {
 		return nil, y.Wrapf(err, "DB::Get key: %q", key)
@@ -535,25 +536,31 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 	}
 
 	keepTogether := true
-	setVersion := func(e *Entry) {
+	entries := make([]*Entry, 0, len(txn.pendingWrites)+len(txn.duplicateWrites)+1)
+	collect := func(e *Entry) {
 		if e.version == 0 {
 			e.version = commitTs
 		} else {
 			keepTogether = false
 		}
+		entries = append(entries, e)
 	}
 	for _, e := range txn.pendingWrites {
-		setVersion(e)
+		collect(e)
 	}
 	// The duplicateWrites slice will be non-empty only if there are duplicate
 	// entries with different versions.
 	for _, e := range txn.duplicateWrites {
-		setVersion(e)
+		collect(e)
 	}
 
-	entries := make([]*Entry, 0, len(txn.pendingWrites)+len(txn.duplicateWrites)+1)
-
-	processEntry := func(e *Entry) {
+	// Every key in an ordered transaction gets the same timestamp. Sort
+	// the raw keys before adding that suffix so prefix keys order correctly.
+	ordered := txn.orderedWrites && keepTogether && len(entries) >= 128
+	if ordered {
+		slices.SortFunc(entries, func(a, b *Entry) int { return bytes.Compare(a.Key, b.Key) })
+	}
+	for _, e := range entries {
 		// Suffix the keys with commit ts, so the key versions are sorted in
 		// descending order of commit timestamp.
 		e.Key = y.KeyWithTs(e.Key, e.version)
@@ -565,27 +572,6 @@ func (txn *Txn) commitAndSend() (func() error, error) {
 		if keepTogether {
 			e.meta |= bitTxn
 		}
-		entries = append(entries, e)
-	}
-
-	// The following debug information is what led to determining the cause of
-	// bank txn violation bug, and it took a whole bunch of effort to narrow it
-	// down to here. So, keep this around for at least a couple of months.
-	// var b strings.Builder
-	// fmt.Fprintf(&b, "Read: %d. Commit: %d. reads: %v. writes: %v. Keys: ",
-	// 	txn.readTs, commitTs, txn.reads, txn.conflictKeys)
-	for _, e := range txn.pendingWrites {
-		processEntry(e)
-	}
-	for _, e := range txn.duplicateWrites {
-		processEntry(e)
-	}
-
-	// Order only single-version transactions. The WAL finish marker still
-	// follows all transaction entries.
-	ordered := txn.orderedWrites && keepTogether && len(entries) >= 128
-	if ordered {
-		slices.SortFunc(entries, func(a, b *Entry) int { return y.CompareKeys(a.Key, b.Key) })
 	}
 
 	if keepTogether {

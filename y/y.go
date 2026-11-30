@@ -111,10 +111,13 @@ func Copy(a []byte) []byte {
 
 // KeyWithTs generates a new key by appending ts to key.
 func KeyWithTs(key []byte, ts uint64) []byte {
-	out := make([]byte, len(key)+8)
-	copy(out, key)
-	binary.BigEndian.PutUint64(out[len(key):], math.MaxUint64-ts)
-	return out
+	return AppendKeyWithTs(make([]byte, 0, len(key)+8), key, ts)
+}
+
+// AppendKeyWithTs appends the raw key and its version to dst.
+func AppendKeyWithTs(dst, key []byte, ts uint64) []byte {
+	dst = append(dst, key...)
+	return binary.BigEndian.AppendUint64(dst, math.MaxUint64-ts)
 }
 
 // ParseTs parses the timestamp from the key bytes.
@@ -130,6 +133,11 @@ func ParseTs(key []byte) uint64 {
 // a<timestamp> would be sorted higher than aa<timestamp> if we use bytes.compare
 // All keys should have timestamp.
 func CompareKeys(key1, key2 []byte) int {
+	// Equal-length keys put the timestamp at the same offset. Comparing the
+	// whole key then has exactly the same order as comparing its two parts.
+	if len(key1) == len(key2) && len(key1) >= 8 {
+		return bytes.Compare(key1, key2)
+	}
 	if cmp := bytes.Compare(key1[:len(key1)-8], key2[:len(key2)-8]); cmp != 0 {
 		return cmp
 	}

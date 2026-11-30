@@ -1721,7 +1721,7 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		}
 		vs, err := h.get(key) // Calls h.RLock() and h.RUnlock().
 		if err != nil {
-			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", key)
+			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", string(key))
 		}
 		if vs.Value == nil && vs.Meta == 0 {
 			continue

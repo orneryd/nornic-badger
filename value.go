@@ -474,6 +474,8 @@ type valueLog struct {
 	writableLogOffset atomic.Uint32 // read by read, written by write
 	numEntriesWritten uint32
 	opt               Options
+	// Only the writer updates this after initialization or a stopped-write reset.
+	syncPending bool
 
 	garbageCh    chan struct{}
 	discardStats *discardStats
@@ -547,6 +549,7 @@ func (vlog *valueLog) createVlogFile() (*logFile, error) {
 	// done via atomics.
 	vlog.writableLogOffset.Store(vlogHeaderSize)
 	vlog.numEntriesWritten = 0
+	vlog.syncPending = vlog.opt.SyncWrites
 	vlog.filesLock.Unlock()
 
 	return lf, nil
@@ -816,7 +819,7 @@ func estimateRequestSize(req *request) uint64 {
 }
 
 // write is thread-unsafe by design and should not be called concurrently.
-func (vlog *valueLog) write(reqs []*request) error {
+func (vlog *valueLog) write(reqs []*request) (err error) {
 	if vlog.db.opt.InMemory {
 		return nil
 	}
@@ -832,11 +835,14 @@ func (vlog *valueLog) write(reqs []*request) error {
 	vlog.filesLock.RUnlock()
 
 	defer func() {
-		if vlog.opt.SyncWrites {
-			if err := curlf.Sync(); err != nil {
-				vlog.opt.Errorf("Error while curlf sync: %v\n", err)
-			}
+		if !vlog.syncPending {
+			return
 		}
+		if syncErr := curlf.Sync(); syncErr != nil {
+			err = errors.Join(err, y.Wrapf(syncErr, "Unable to sync value log: %q", curlf.path))
+			return
+		}
+		vlog.syncPending = false
 	}()
 
 	write := func(buf *bytes.Buffer) error {
@@ -845,6 +851,7 @@ func (vlog *valueLog) write(reqs []*request) error {
 		}
 
 		n := uint32(buf.Len())
+		vlog.syncPending = vlog.opt.SyncWrites
 		endOffset := vlog.writableLogOffset.Add(n)
 		// Increase the file size if we cannot accommodate this entry.
 		// [Aman] Should this be >= or just >? Doesn't make sense to extend the file if it big enough already.
@@ -878,16 +885,22 @@ func (vlog *valueLog) write(reqs []*request) error {
 	}
 
 	buf := new(bytes.Buffer)
+	dynamicThreshold := vlog.db.threshold.valueCh != nil
 	for i := range reqs {
 		b := reqs[i]
 		b.Ptrs = b.Ptrs[:0]
 		var written, bytesWritten int
-		valueSizes := make([]int64, 0, len(b.Entries))
+		var valueSizes []int64
+		if dynamicThreshold {
+			valueSizes = make([]int64, 0, len(b.Entries))
+		}
 		for j := range b.Entries {
 			buf.Reset()
 
 			e := b.Entries[j]
-			valueSizes = append(valueSizes, int64(len(e.Value)))
+			if dynamicThreshold {
+				valueSizes = append(valueSizes, int64(len(e.Value)))
+			}
 			if e.skipVlogAndSetThreshold(vlog.db.valueThreshold()) {
 				b.Ptrs = append(b.Ptrs, valuePointer{})
 				continue
@@ -924,7 +937,9 @@ func (vlog *valueLog) write(reqs []*request) error {
 		y.NumBytesWrittenVlogAdd(vlog.opt.MetricsEnabled, int64(bytesWritten))
 
 		vlog.numEntriesWritten += uint32(written)
-		vlog.db.threshold.update(valueSizes)
+		if dynamicThreshold {
+			vlog.db.threshold.update(valueSizes)
+		}
 		// We write to disk here so that all entries that are part of the same transaction are
 		// written to the same vlog file.
 		if err := toDisk(); err != nil {
@@ -1149,6 +1164,13 @@ type vlogThreshold struct {
 }
 
 func initVlogThreshold(opt *Options) *vlogThreshold {
+	lt := &vlogThreshold{logger: opt.Logger, percentile: opt.VLogPercentile}
+	lt.valueThreshold.Store(opt.ValueThreshold)
+	// Zero percentile means the configured threshold is fixed. The histogram
+	// would always return its initial lower bound, regardless of the writes.
+	if opt.VLogPercentile == 0 {
+		return lt
+	}
 	getBounds := func() []float64 {
 		mxbd := opt.maxValueThreshold
 		mnbd := float64(opt.ValueThreshold)
@@ -1169,21 +1191,18 @@ func initVlogThreshold(opt *Options) *vlogThreshold {
 		}
 		return bounds
 	}
-	lt := &vlogThreshold{
-		logger:     opt.Logger,
-		percentile: opt.VLogPercentile,
-		valueCh:    make(chan []int64, 1000),
-		clearCh:    make(chan bool, 1),
-		closer:     z.NewCloser(1),
-		vlMetrics:  z.NewHistogramData(getBounds()),
-	}
-	lt.valueThreshold.Store(opt.ValueThreshold)
+	lt.valueCh = make(chan []int64, 1000)
+	lt.clearCh = make(chan bool, 1)
+	lt.closer = z.NewCloser(1)
+	lt.vlMetrics = z.NewHistogramData(getBounds())
 	return lt
 }
 
 func (v *vlogThreshold) Clear(opt Options) {
 	v.valueThreshold.Store(opt.ValueThreshold)
-	v.clearCh <- true
+	if v.clearCh != nil {
+		v.clearCh <- true
+	}
 }
 
 func (v *vlogThreshold) update(sizes []int64) {
@@ -1191,7 +1210,9 @@ func (v *vlogThreshold) update(sizes []int64) {
 }
 
 func (v *vlogThreshold) close() {
-	v.closer.SignalAndWait()
+	if v.closer != nil {
+		v.closer.SignalAndWait()
+	}
 }
 
 func (v *vlogThreshold) listenForValueThresholdUpdate() {

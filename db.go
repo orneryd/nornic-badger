@@ -388,7 +388,9 @@ func Open(opt Options) (*DB, error) {
 	db.orc.readMark.Done(db.orc.nextTxnTs)
 	db.orc.incrementNextTs()
 
-	go db.threshold.listenForValueThresholdUpdate()
+	if db.threshold.valueCh != nil {
+		go db.threshold.listenForValueThresholdUpdate()
+	}
 
 	if err := db.initBannedNamespaces(); err != nil {
 		return db, fmt.Errorf("While setting banned keys: %w", err)
@@ -863,9 +865,6 @@ func (db *DB) writeToLSM(b *request) error {
 			return y.Wrapf(err, "while writing to memTable")
 		}
 	}
-	if db.opt.SyncWrites {
-		return db.mt.SyncWAL()
-	}
 	return nil
 }
 
@@ -904,10 +903,15 @@ func (db *DB) writeRequests(reqs []*request) error {
 			done(err)
 			return y.Wrap(err, "writeRequests")
 		}
+		db.mt.walSyncPending = db.opt.SyncWrites
 		if err := db.writeToLSM(b); err != nil {
 			done(err)
 			return y.Wrap(err, "writeRequests")
 		}
+	}
+	if err := db.mt.syncPendingWAL(); err != nil {
+		done(err)
+		return y.Wrap(err, "writeRequests")
 	}
 
 	db.opt.Debugf("Sending updates to subscribers")
@@ -1055,6 +1059,10 @@ func (db *DB) ensureRoomForWrite() error {
 	y.AssertTrue(db.mt != nil) // A nil mt indicates that DB is being closed.
 	if !db.mt.isFull() {
 		return nil
+	}
+	// The flusher can retire this WAL as soon as we hand the table over.
+	if err := db.mt.syncPendingWAL(); err != nil {
+		return err
 	}
 
 	for {

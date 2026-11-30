@@ -38,6 +38,8 @@ type memTable struct {
 	maxVersion uint64
 	opt        Options
 	buf        *bytes.Buffer
+	// Only the write goroutine tracks whether it owes this WAL a sync.
+	walSyncPending bool
 }
 
 func (db *DB) openMemTables(opt Options) error {
@@ -154,6 +156,17 @@ func (db *DB) mtFilePath(fid int) string {
 
 func (mt *memTable) SyncWAL() error {
 	return mt.wal.Sync()
+}
+
+func (mt *memTable) syncPendingWAL() error {
+	if !mt.walSyncPending {
+		return nil
+	}
+	if err := mt.SyncWAL(); err != nil {
+		return err
+	}
+	mt.walSyncPending = false
+	return nil
 }
 
 func (mt *memTable) isFull() bool {
