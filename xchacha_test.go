@@ -79,6 +79,10 @@ func TestXChaChaModeSwitchKeepsOlderAESFilesReadable(t *testing.T) {
 	}
 	require.Positive(t, aesKeys)
 	require.Positive(t, xKeys)
+	require.True(t, registry.HasEncryptionAlgorithm(EncryptionAES))
+	require.True(t, registry.HasEncryptionAlgorithm(EncryptionXChaCha20Poly1305))
+	require.False(t, registry.HasEncryptionAlgorithm(EncryptionAlgorithm(255)))
+	require.NoError(t, registry.Close())
 
 	// Reopening in AES mode must still decode XChaCha files, and compaction
 	// must preserve both values while writing a new AES table.
@@ -90,6 +94,14 @@ func TestXChaChaModeSwitchKeepsOlderAESFilesReadable(t *testing.T) {
 	requireCipherTestValue(t, db, "old", largeAES)
 	requireCipherTestValue(t, db, "new", largeX)
 	require.NoError(t, db.Close())
+
+	registry, err = OpenKeyRegistry(KeyRegistryOptions{
+		Dir: dir, ReadOnly: true, EncryptionKey: master,
+	})
+	require.NoError(t, err)
+	require.True(t, registry.HasEncryptionAlgorithm(EncryptionXChaCha20Poly1305),
+		"a historical XChaCha key must remain detectable after AES becomes latest")
+	require.NoError(t, registry.Close())
 
 	readOnly := xchachaTestOptions(dir, master, EncryptionXChaCha20Poly1305).WithReadOnly(true)
 	db, err = Open(readOnly)

@@ -67,6 +67,7 @@ type bblock struct {
 	baseKey      []byte   // Base key for the current block.
 	entryOffsets []uint32 // Offsets of entries present in current block.
 	end          int      // Points to the end offset of the block.
+	ordinal      uint32   // Position in the finished SST.
 }
 
 // Builder is used in building a table.
@@ -191,7 +192,7 @@ func (b *Builder) handleBlock() {
 			blockBuf = out
 		}
 		if b.shouldEncrypt() {
-			out, err := b.encrypt(blockBuf, encryptedDataBlock)
+			out, err := b.encrypt(blockBuf, encryptedDataBlock, item.ordinal)
 			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
 			blockBuf = out
 		}
@@ -305,6 +306,7 @@ func (b *Builder) finishBlock() {
 	b.append(checksum)
 	b.append(y.U32ToBytes(uint32(len(checksum))))
 
+	b.curBlock.ordinal = uint32(len(b.blockList))
 	b.blockList = append(b.blockList, b.curBlock)
 	b.uncompressedSize.Add(uint32(b.curBlock.end))
 
@@ -472,7 +474,7 @@ func (b *Builder) Done() buildData {
 
 	var err error
 	if b.shouldEncrypt() {
-		index, err = b.encrypt(index, encryptedTableIndex)
+		index, err = b.encrypt(index, encryptedTableIndex, tableIndexOrdinal)
 		y.Check(err)
 	}
 	checksum := b.calculateChecksum(index)
@@ -516,7 +518,7 @@ func (b *Builder) Opts() *Options {
 
 // encrypt will encrypt the given data and appends IV to the end of the encrypted data.
 // This should be only called only after checking shouldEncrypt method.
-func (b *Builder) encrypt(data []byte, kind encryptedRecordKind) ([]byte, error) {
+func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
 	if b.DataKey().EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(b.DataKey().Data) != chacha20poly1305.KeySize {
 			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
@@ -530,7 +532,8 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind) ([]byte, error)
 			return nil, err
 		}
 		dst := b.alloc.Allocate(len(data) + aead.Overhead() + len(nonce))
-		sealed := aead.Seal(dst[:0], nonce[:], data, []byte{byte(kind)})
+		aad := encryptedRecordAAD(kind, ordinal)
+		sealed := aead.Seal(dst[:0], nonce[:], data, aad[:])
 		copy(dst[len(sealed):], nonce[:])
 		return dst, nil
 	}

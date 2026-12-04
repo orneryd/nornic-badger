@@ -312,6 +312,24 @@ func (kr *KeyRegistry) DataKey(id uint64) (*pb.DataKey, error) {
 	return dk, nil
 }
 
+// HasEncryptionAlgorithm reports whether any data key, including a historical
+// key superseded by rotation, uses algorithm. OpenKeyRegistry with ReadOnly to
+// inspect a store without changing its data-key registry.
+func (kr *KeyRegistry) HasEncryptionAlgorithm(algorithm EncryptionAlgorithm) bool {
+	want, err := algorithm.dataKeyAlgorithm()
+	if err != nil {
+		return false
+	}
+	kr.RLock()
+	defer kr.RUnlock()
+	for _, key := range kr.dataKeys {
+		if key.EncryptionAlgo == want {
+			return true
+		}
+	}
+	return false
+}
+
 // LatestDataKey will give you the latest generated datakey based on the rotation
 // period. If the last generated datakey lifetime exceeds the rotation period.
 // It'll create new datakey.

@@ -22,11 +22,20 @@ compaction writes the selected algorithm while retaining the data from both
 formats. The table manifest records the algorithm and verifies it against the
 data-key registry at open.
 
+For store-level policy checks before opening Badger, callers can open the
+key registry read-only with the external master key and call
+`HasEncryptionAlgorithm(EncryptionXChaCha20Poly1305)`. This scans historical
+data keys as well as the newest one, so an older XChaCha file is detectable
+after later writes return to AES. An empty registry cannot establish a prior
+cipher choice; the caller must handle that case in its own store metadata.
+
 SST blocks and indexes store ciphertext, tag, then a random 24-byte nonce.
-The authenticated data distinguishes data blocks from table indexes.
-The SST tag detects changed ciphertext, but the current SST format does not
-bind a block to a table ID or offset. A party able to rewrite files may replay
-a previously valid ciphertext block under the same data key. This cipher
+The authenticated data distinguishes data blocks from table indexes and binds
+each data block to its ordinal within the SST. Swapping ciphertext blocks at
+different ordinals fails authentication. The current SST format does not bind
+a block to a table ID or trusted manifest version. A party able to rewrite
+files may replay a previously valid ciphertext block at the same ordinal
+under the same data key, or replay a whole table. This cipher
 selection does not provide rollback protection for an entire database.
 For each log file, the existing 20-byte header stores a data-key ID and a
 random 12-byte base. An XChaCha nonce combines that base, the key ID, and the

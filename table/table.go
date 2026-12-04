@@ -562,7 +562,7 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 
 	if t.shouldDecrypt() {
 		// Decrypt the block if it is encrypted.
-		if blk.data, err = t.decrypt(blk.data, true, encryptedDataBlock); err != nil {
+		if blk.data, err = t.decrypt(blk.data, true, encryptedDataBlock, uint32(idx)); err != nil {
 			return nil, err
 		}
 		// blk.data is allocated via Calloc. So, do free.
@@ -696,7 +696,7 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 	var err error
 	// Decrypt the table index if it is encrypted.
 	if t.shouldDecrypt() {
-		if data, err = t.decrypt(data, false, encryptedTableIndex); err != nil {
+		if data, err = t.decrypt(data, false, encryptedTableIndex, tableIndexOrdinal); err != nil {
 			return nil, y.Wrapf(err,
 				"Error while decrypting table index for the table %d in readTableIndex", t.id)
 		}
@@ -753,7 +753,7 @@ func (t *Table) EncryptionAlgorithm() pb.EncryptionAlgo {
 }
 
 // decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
-func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind) ([]byte, error) {
+func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
 	if t.opt.DataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(t.opt.DataKey.Data) != chacha20poly1305.KeySize ||
 			len(data) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
@@ -773,7 +773,8 @@ func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind) (
 		} else {
 			dst = make([]byte, plaintextSize)
 		}
-		plaintext, err := aead.Open(dst[:0], nonce, ciphertext, []byte{byte(kind)})
+		aad := encryptedRecordAAD(kind, ordinal)
+		plaintext, err := aead.Open(dst[:0], nonce, ciphertext, aad[:])
 		if err != nil {
 			if viaCalloc {
 				z.Free(dst)
