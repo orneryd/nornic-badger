@@ -330,6 +330,7 @@ func Open(opt Options) (*DB, error) {
 		ReadOnly:                      opt.ReadOnly,
 		Dir:                           opt.Dir,
 		EncryptionKey:                 opt.EncryptionKey,
+		EncryptionAlgorithm:           opt.EncryptionAlgorithm,
 		EncryptionKeyRotationDuration: opt.EncryptionKeyRotationDuration,
 		InMemory:                      opt.InMemory,
 	}

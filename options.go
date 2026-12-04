@@ -85,7 +85,8 @@ type Options struct {
 	VerifyValueChecksum bool
 
 	// Encryption related options.
-	EncryptionKey                 []byte        // encryption key
+	EncryptionKey                 []byte // encryption key
+	EncryptionAlgorithm           EncryptionAlgorithm
 	EncryptionKeyRotationDuration time.Duration // key rotation duration
 
 	// BypassLockGuard will bypass the lock guard on badger. Bypassing lock
@@ -174,6 +175,7 @@ func DefaultOptions(path string) Options {
 
 		Logger:                        defaultLogger(INFO),
 		EncryptionKey:                 []byte{},
+		EncryptionAlgorithm:           EncryptionAES,
 		EncryptionKeyRotationDuration: 10 * 24 * time.Hour, // Default 10 days.
 		DetectConflicts:               true,
 		NamespaceOffset:               -1,
@@ -634,11 +636,19 @@ func (opt Options) WithCompactL0OnClose(val bool) Options {
 	return opt
 }
 
-// WithEncryptionKey is used to encrypt the data with AES. Type of AES is used based on the key
-// size. For example 16 bytes will use AES-128. 24 bytes will use AES-192. 32 bytes will
-// use AES-256.
+// WithEncryptionKey supplies the caller-managed master key for data-file
+// encryption. The default AES format uses AES-128, AES-192, or AES-256 for
+// 16-, 24-, or 32-byte keys respectively. XChaCha20-Poly1305 requires 32 bytes.
 func (opt Options) WithEncryptionKey(key []byte) Options {
 	opt.EncryptionKey = key
+	return opt
+}
+
+// WithEncryptionAlgorithm selects the cipher for newly written encrypted
+// tables and log records. Existing files retain the cipher in their data keys.
+// XChaCha20-Poly1305 requires a 32-byte encryption key.
+func (opt Options) WithEncryptionAlgorithm(algorithm EncryptionAlgorithm) Options {
+	opt.EncryptionAlgorithm = algorithm
 	return opt
 }
 

@@ -24,8 +24,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // maxVlogFileSize is the maximum size of the vlog file which can be created. Vlog Offset is of
@@ -116,6 +118,10 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	if h.klen > uint32(1<<16) { // Key length must be below uint16.
 		return nil, errTruncate
 	}
+	entrySize := uint64(h.klen) + uint64(h.vlen) + uint64(r.lf.entryEncryptionOverhead())
+	if entrySize > uint64(math.MaxInt32) {
+		return nil, errTruncate
+	}
 	kl := int(h.klen)
 	if cap(r.k) < kl {
 		r.k = make([]byte, 2*kl)
@@ -128,7 +134,7 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	e := &Entry{}
 	e.offset = r.recordOffset
 	e.hlen = hlen
-	buf := make([]byte, h.klen+h.vlen)
+	buf := make([]byte, int(entrySize))
 	if _, err := io.ReadFull(tee, buf[:]); err != nil {
 		if err == io.EOF {
 			err = errTruncate
@@ -136,7 +142,9 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 		return nil, err
 	}
 	if r.lf.encryptionEnabled() {
-		if buf, err = r.lf.decryptKV(buf[:], r.recordOffset); err != nil {
+		var headerBytes [maxHeaderSize]byte
+		encoded := h.Encode(headerBytes[:])
+		if buf, err = r.lf.decryptKV(buf, r.recordOffset, headerBytes[:encoded]); err != nil {
 			return nil, err
 		}
 	}
@@ -790,7 +798,7 @@ func (vlog *valueLog) validateWrites(reqs []*request) error {
 	vlogOffset := uint64(vlog.woffset())
 	for _, req := range reqs {
 		// calculate size of the request.
-		size := estimateRequestSize(req)
+		size := vlog.estimateRequestSize(req)
 		estimatedVlogOffset := vlogOffset + size
 		if estimatedVlogOffset > uint64(maxVlogFileSize) {
 			return fmt.Errorf("Request size offset %d is bigger than maximum offset %d",
@@ -810,10 +818,13 @@ func (vlog *valueLog) validateWrites(reqs []*request) error {
 }
 
 // estimateRequestSize returns the size that needed to be written for the given request.
-func estimateRequestSize(req *request) uint64 {
+func (vlog *valueLog) estimateRequestSize(req *request) uint64 {
 	size := uint64(0)
 	for _, e := range req.Entries {
 		size += uint64(maxHeaderSize + len(e.Key) + len(e.Value) + crc32.Size)
+		if vlog.opt.EncryptionAlgorithm == EncryptionXChaCha20Poly1305 {
+			size += uint64(chacha20poly1305.Overhead)
+		}
 	}
 	return size
 }
@@ -1002,10 +1013,23 @@ func (vlog *valueLog) Read(vp valuePointer, _ *y.Slice) ([]byte, func(), error) 
 		}
 	}
 	var h header
-	headerLen := h.Decode(buf)
+	headerLen := 0
+	if lf.dataKey != nil && lf.dataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		var decodeErr error
+		h, headerLen, decodeErr = decodeAuthenticatedLogHeader(buf)
+		if decodeErr != nil {
+			return nil, cb, decodeErr
+		}
+	} else {
+		headerLen = h.Decode(buf)
+	}
 	kv := buf[headerLen:]
 	if lf.encryptionEnabled() {
-		kv, err = lf.decryptKV(kv, vp.Offset)
+		payloadSize := uint64(h.klen) + uint64(h.vlen) + uint64(lf.entryEncryptionOverhead())
+		if payloadSize > uint64(len(kv)) {
+			return nil, cb, y.ErrEOF
+		}
+		kv, err = lf.decryptKV(kv[:payloadSize], vp.Offset, buf[:headerLen])
 		if err != nil {
 			return nil, cb, err
 		}
