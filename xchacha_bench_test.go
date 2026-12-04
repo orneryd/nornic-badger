@@ -148,8 +148,9 @@ func BenchmarkEncryptedReopen(b *testing.B) {
 	}
 }
 
-// BenchmarkEncryptedCompaction prepares two SST generations, then times the
-// merge and re-encryption of inline values under each selected cipher.
+// BenchmarkEncryptedCompaction leaves three SST generations in L0 with
+// automatic compactors disabled, then times their actual merge and
+// re-encryption of inline values under each selected cipher.
 func BenchmarkEncryptedCompaction(b *testing.B) {
 	for _, algorithm := range []struct {
 		name string
@@ -161,18 +162,20 @@ func BenchmarkEncryptedCompaction(b *testing.B) {
 		b.Run(algorithm.name, func(b *testing.B) {
 			master := bytes.Repeat([]byte{0x71}, chacha20poly1305.KeySize)
 			value := bytes.Repeat([]byte{0x72}, 256)
-			b.SetBytes(2048 * int64(len(value)))
+			b.SetBytes(2046 * int64(len(value)))
 			for iteration := 0; iteration < b.N; iteration++ {
 				b.StopTimer()
-				opts := xchachaTestOptions(b.TempDir(), master, algorithm.id).WithValueThreshold(1 << 20)
-				for generation := 0; generation < 2; generation++ {
+				opts := xchachaTestOptions(b.TempDir(), master, algorithm.id).
+					WithValueThreshold(1 << 20).WithNumCompactors(0).
+					WithNumLevelZeroTables(2)
+				for generation := 0; generation < 3; generation++ {
 					db, err := Open(opts)
 					if err != nil {
 						b.Fatal(err)
 					}
-					for item := 0; item < 1024; item++ {
+					for item := 0; item < 682; item++ {
 						var key [8]byte
-						binary.BigEndian.PutUint64(key[:], uint64(generation*1024+item))
+						binary.BigEndian.PutUint64(key[:], uint64(generation*682+item))
 						if err := db.Update(func(txn *Txn) error { return txn.Set(key[:], value) }); err != nil {
 							b.Fatal(err)
 						}
@@ -184,6 +187,9 @@ func BenchmarkEncryptedCompaction(b *testing.B) {
 				db, err := Open(opts)
 				if err != nil {
 					b.Fatal(err)
+				}
+				if count := db.lc.levels[0].numTables(); count < 3 {
+					b.Fatalf("expected three uncompacted L0 tables; got %d", count)
 				}
 				b.StartTimer()
 				err = db.Flatten(1)
