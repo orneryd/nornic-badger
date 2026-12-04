@@ -7,7 +7,9 @@ package table
 
 import (
 	"crypto/aes"
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
@@ -188,7 +191,7 @@ func (b *Builder) handleBlock() {
 			blockBuf = out
 		}
 		if b.shouldEncrypt() {
-			out, err := b.encrypt(blockBuf)
+			out, err := b.encrypt(blockBuf, encryptedDataBlock)
 			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
 			blockBuf = out
 		}
@@ -469,7 +472,7 @@ func (b *Builder) Done() buildData {
 
 	var err error
 	if b.shouldEncrypt() {
-		index, err = b.encrypt(index)
+		index, err = b.encrypt(index, encryptedTableIndex)
 		y.Check(err)
 	}
 	checksum := b.calculateChecksum(index)
@@ -513,7 +516,27 @@ func (b *Builder) Opts() *Options {
 
 // encrypt will encrypt the given data and appends IV to the end of the encrypted data.
 // This should be only called only after checking shouldEncrypt method.
-func (b *Builder) encrypt(data []byte) ([]byte, error) {
+func (b *Builder) encrypt(data []byte, kind encryptedRecordKind) ([]byte, error) {
+	if b.DataKey().EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		if len(b.DataKey().Data) != chacha20poly1305.KeySize {
+			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
+		}
+		var nonce [chacha20poly1305.NonceSizeX]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, y.Wrapf(err, "generating XChaCha20-Poly1305 table nonce")
+		}
+		aead, err := chacha20poly1305.NewX(b.DataKey().Data)
+		if err != nil {
+			return nil, err
+		}
+		dst := b.alloc.Allocate(len(data) + aead.Overhead() + len(nonce))
+		sealed := aead.Seal(dst[:0], nonce[:], data, []byte{byte(kind)})
+		copy(dst[len(sealed):], nonce[:])
+		return dst, nil
+	}
+	if b.DataKey().EncryptionAlgo != pb.EncryptionAlgo_aes {
+		return nil, fmt.Errorf("unsupported table encryption algorithm %d", b.DataKey().EncryptionAlgo)
+	}
 	iv, err := y.GenerateIV()
 	if err != nil {
 		return data, y.Wrapf(err, "Error while generating IV in Builder.encrypt")

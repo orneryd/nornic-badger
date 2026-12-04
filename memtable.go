@@ -26,6 +26,7 @@ import (
 	"github.com/dgraph-io/badger/v4/skl"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // memTable structure stores a skiplist and a corresponding WAL. Writes to memTable are written
@@ -315,14 +316,10 @@ func (lf *logFile) encodeEntry(buf *bytes.Buffer, e *Entry, offset uint32) (int,
 	y.Check2(writer.Write(headerEnc[:sz]))
 	// we'll encrypt only key and value.
 	if lf.encryptionEnabled() {
-		// TODO: no need to allocate the bytes. we can calculate the encrypted buf one by one
-		// since we're using ctr mode of AES encryption. Ordering won't changed. Need some
-		// refactoring in XORBlock which will work like stream cipher.
-		eBuf := make([]byte, 0, len(e.Key)+len(e.Value))
+		eBuf := make([]byte, 0, len(e.Key)+len(e.Value)+lf.entryEncryptionOverhead())
 		eBuf = append(eBuf, e.Key...)
 		eBuf = append(eBuf, e.Value...)
-		if err := y.XORBlockStream(
-			writer, eBuf, lf.dataKey.Data, lf.generateIV(offset)); err != nil {
+		if err := lf.encryptKV(writer, eBuf, offset, headerEnc[:sz]); err != nil {
 			return 0, y.Wrapf(err, "Error while encoding entry for vlog.")
 		}
 	} else {
@@ -335,7 +332,7 @@ func (lf *logFile) encodeEntry(buf *bytes.Buffer, e *Entry, offset uint32) (int,
 	binary.BigEndian.PutUint32(crcBuf[:], hash.Sum32())
 	y.Check2(buf.Write(crcBuf[:]))
 	// return encoded length.
-	return len(headerEnc[:sz]) + len(e.Key) + len(e.Value) + len(crcBuf), nil
+	return sz + len(e.Key) + len(e.Value) + lf.entryEncryptionOverhead() + len(crcBuf), nil
 }
 
 func (lf *logFile) writeEntry(buf *bytes.Buffer, e *Entry, opt Options) error {
@@ -353,13 +350,24 @@ func (lf *logFile) writeEntry(buf *bytes.Buffer, e *Entry, opt Options) error {
 
 func (lf *logFile) decodeEntry(buf []byte, offset uint32) (*Entry, error) {
 	var h header
-	hlen := h.Decode(buf)
+	hlen := 0
+	if lf.dataKey != nil && lf.dataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		var err error
+		h, hlen, err = decodeAuthenticatedLogHeader(buf)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		hlen = h.Decode(buf)
+	}
 	kv := buf[hlen:]
+	payloadLen := uint64(h.klen) + uint64(h.vlen) + uint64(lf.entryEncryptionOverhead())
+	if payloadLen > uint64(len(kv)) {
+		return nil, y.ErrEOF
+	}
 	if lf.encryptionEnabled() {
 		var err error
-		// No need to worry about mmap. because, XORBlock allocates a byte array to do the
-		// xor. So, the given slice is not being mutated.
-		if kv, err = lf.decryptKV(kv, offset); err != nil {
+		if kv, err = lf.decryptKV(kv[:payloadLen], offset, buf[:hlen]); err != nil {
 			return nil, err
 		}
 	}
@@ -374,8 +382,104 @@ func (lf *logFile) decodeEntry(buf []byte, offset uint32) (*Entry, error) {
 	return e, nil
 }
 
-func (lf *logFile) decryptKV(buf []byte, offset uint32) ([]byte, error) {
-	return y.XORBlockAllocate(buf, lf.dataKey.Data, lf.generateIV(offset))
+// decodeAuthenticatedLogHeader validates every length before an encrypted
+// record uses it to slice the mapped file. The raw header bytes remain AEAD
+// associated data, so a changed but parseable header still fails authentication.
+func decodeAuthenticatedLogHeader(buf []byte) (header, int, error) {
+	var h header
+	if len(buf) < 5 {
+		return h, 0, y.ErrEOF
+	}
+	h.meta, h.userMeta = buf[0], buf[1]
+	index := 2
+	read := func() (uint64, error) {
+		if index >= len(buf) {
+			return 0, y.ErrEOF
+		}
+		value, length := binary.Uvarint(buf[index:])
+		if length <= 0 {
+			return 0, fmt.Errorf("invalid authenticated log header")
+		}
+		index += length
+		return value, nil
+	}
+	keyLength, err := read()
+	if err != nil {
+		return h, 0, err
+	}
+	valueLength, err := read()
+	if err != nil {
+		return h, 0, err
+	}
+	if keyLength > uint64(^uint32(0)) || valueLength > uint64(^uint32(0)) {
+		return h, 0, fmt.Errorf("authenticated log length exceeds the on-disk format")
+	}
+	h.klen, h.vlen = uint32(keyLength), uint32(valueLength)
+	h.expiresAt, err = read()
+	if err != nil {
+		return h, 0, err
+	}
+	return h, index, nil
+}
+
+func (lf *logFile) entryEncryptionOverhead() int {
+	if lf.dataKey != nil && lf.dataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		return chacha20poly1305.Overhead
+	}
+	return 0
+}
+
+// The 12-byte random per-file prefix makes nonce collisions across files
+// negligible. Key ID and record offset distinguish every record within a file.
+func (lf *logFile) xchachaNonce(offset uint32) [chacha20poly1305.NonceSizeX]byte {
+	var nonce [chacha20poly1305.NonceSizeX]byte
+	copy(nonce[:12], lf.baseIV)
+	binary.BigEndian.PutUint64(nonce[12:20], lf.dataKey.KeyId)
+	binary.BigEndian.PutUint32(nonce[20:], offset)
+	return nonce
+}
+
+func (lf *logFile) encryptKV(writer io.Writer, data []byte, offset uint32, header []byte) error {
+	switch lf.dataKey.EncryptionAlgo {
+	case pb.EncryptionAlgo_aes:
+		return y.XORBlockStream(writer, data, lf.dataKey.Data, lf.generateIV(offset))
+	case pb.EncryptionAlgo_xchacha20_poly1305:
+		if len(lf.dataKey.Data) != chacha20poly1305.KeySize {
+			return fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
+		}
+		aead, err := chacha20poly1305.NewX(lf.dataKey.Data)
+		if err != nil {
+			return err
+		}
+		nonce := lf.xchachaNonce(offset)
+		sealed := aead.Seal(data[:0], nonce[:], data, header)
+		n, err := writer.Write(sealed)
+		if err == nil && n != len(sealed) {
+			return io.ErrShortWrite
+		}
+		return err
+	default:
+		return fmt.Errorf("unsupported log encryption algorithm %d", lf.dataKey.EncryptionAlgo)
+	}
+}
+
+func (lf *logFile) decryptKV(buf []byte, offset uint32, header []byte) ([]byte, error) {
+	switch lf.dataKey.EncryptionAlgo {
+	case pb.EncryptionAlgo_aes:
+		return y.XORBlockAllocate(buf, lf.dataKey.Data, lf.generateIV(offset))
+	case pb.EncryptionAlgo_xchacha20_poly1305:
+		if len(lf.dataKey.Data) != chacha20poly1305.KeySize || len(buf) < chacha20poly1305.Overhead {
+			return nil, fmt.Errorf("invalid XChaCha20-Poly1305 log record")
+		}
+		aead, err := chacha20poly1305.NewX(lf.dataKey.Data)
+		if err != nil {
+			return nil, err
+		}
+		nonce := lf.xchachaNonce(offset)
+		return aead.Open(nil, nonce[:], buf, header)
+	default:
+		return nil, fmt.Errorf("unsupported log encryption algorithm %d", lf.dataKey.EncryptionAlgo)
+	}
 }
 
 // KeyID returns datakey's ID.
@@ -488,7 +592,7 @@ loop:
 		}
 
 		var vp valuePointer
-		vp.Len = uint32(e.hlen + len(e.Key) + len(e.Value) + crc32.Size)
+		vp.Len = uint32(e.hlen + len(e.Key) + len(e.Value) + lf.entryEncryptionOverhead() + crc32.Size)
 		read.recordOffset += vp.Len
 
 		vp.Offset = e.offset

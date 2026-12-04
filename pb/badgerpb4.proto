@@ -38,6 +38,7 @@ message ManifestChangeSet {
 
 enum EncryptionAlgo {
   aes = 0;
+  xchacha20_poly1305 = 1;
 }
 
 message ManifestChange {
@@ -67,6 +68,7 @@ message DataKey {
   bytes  data       = 2;
   bytes  iv         = 3;
   int64  created_at = 4;
+  EncryptionAlgo encryption_algo = 5;
 }
 
 message Match {

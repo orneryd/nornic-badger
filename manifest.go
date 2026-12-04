@@ -60,9 +60,10 @@ type levelManifest struct {
 // TableManifest contains information about a specific table
 // in the LSM tree.
 type TableManifest struct {
-	Level       uint8
-	KeyID       uint64
-	Compression options.CompressionType
+	Level          uint8
+	KeyID          uint64
+	EncryptionAlgo pb.EncryptionAlgo
+	Compression    options.CompressionType
 }
 
 // manifestFile holds the file pointer (and other info) about the manifest file, which is a log
@@ -100,7 +101,7 @@ const (
 func (m *Manifest) asChanges() []*pb.ManifestChange {
 	changes := make([]*pb.ManifestChange, 0, len(m.Tables))
 	for id, tm := range m.Tables {
-		changes = append(changes, newCreateChange(id, int(tm.Level), tm.KeyID, tm.Compression))
+		changes = append(changes, newCreateChange(id, int(tm.Level), tm.KeyID, tm.Compression, tm.EncryptionAlgo))
 	}
 	return changes
 }
@@ -429,13 +430,17 @@ func ReplayManifestFile(fp *os.File, extMagic uint16, opt Options) (Manifest, in
 func applyManifestChange(build *Manifest, tc *pb.ManifestChange, opt Options) error {
 	switch tc.Op {
 	case pb.ManifestChange_CREATE:
+		if !validDataKeyAlgorithm(tc.EncryptionAlgo) {
+			return fmt.Errorf("MANIFEST table %d has unsupported encryption algorithm %d", tc.Id, tc.EncryptionAlgo)
+		}
 		if _, ok := build.Tables[tc.Id]; ok {
 			return fmt.Errorf("MANIFEST invalid, table %d exists", tc.Id)
 		}
 		build.Tables[tc.Id] = TableManifest{
-			Level:       uint8(tc.Level),
-			KeyID:       tc.KeyId,
-			Compression: options.CompressionType(tc.Compression),
+			Level:          uint8(tc.Level),
+			KeyID:          tc.KeyId,
+			EncryptionAlgo: tc.EncryptionAlgo,
+			Compression:    options.CompressionType(tc.Compression),
 		}
 		for len(build.Levels) <= int(tc.Level) {
 			build.Levels = append(build.Levels, levelManifest{make(map[uint64]struct{})})
@@ -472,14 +477,17 @@ func applyChangeSet(build *Manifest, changeSet *pb.ManifestChangeSet, opt Option
 }
 
 func newCreateChange(
-	id uint64, level int, keyID uint64, c options.CompressionType) *pb.ManifestChange {
+	id uint64, level int, keyID uint64, c options.CompressionType, algorithms ...pb.EncryptionAlgo) *pb.ManifestChange {
+	algorithm := pb.EncryptionAlgo_aes
+	if len(algorithms) > 0 {
+		algorithm = algorithms[0]
+	}
 	return &pb.ManifestChange{
-		Id:    id,
-		Op:    pb.ManifestChange_CREATE,
-		Level: uint32(level),
-		KeyId: keyID,
-		// Hard coding it, since we're supporting only AES for now.
-		EncryptionAlgo: pb.EncryptionAlgo_aes,
+		Id:             id,
+		Op:             pb.ManifestChange_CREATE,
+		Level:          uint32(level),
+		KeyId:          keyID,
+		EncryptionAlgo: algorithm,
 		Compression:    uint32(c),
 	}
 }

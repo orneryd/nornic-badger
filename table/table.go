@@ -32,6 +32,7 @@ import (
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
 	"github.com/dgraph-io/ristretto/v2/z"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const fileSuffix = ".sst"
@@ -561,7 +562,7 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 
 	if t.shouldDecrypt() {
 		// Decrypt the block if it is encrypted.
-		if blk.data, err = t.decrypt(blk.data, true); err != nil {
+		if blk.data, err = t.decrypt(blk.data, true, encryptedDataBlock); err != nil {
 			return nil, err
 		}
 		// blk.data is allocated via Calloc. So, do free.
@@ -695,7 +696,7 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 	var err error
 	// Decrypt the table index if it is encrypted.
 	if t.shouldDecrypt() {
-		if data, err = t.decrypt(data, false); err != nil {
+		if data, err = t.decrypt(data, false, encryptedTableIndex); err != nil {
 			return nil, y.Wrapf(err,
 				"Error while decrypting table index for the table %d in readTableIndex", t.id)
 		}
@@ -743,8 +744,50 @@ func (t *Table) KeyID() uint64 {
 	return 0
 }
 
+// EncryptionAlgorithm identifies the cipher that wrote this table.
+func (t *Table) EncryptionAlgorithm() pb.EncryptionAlgo {
+	if t.opt.DataKey == nil {
+		return pb.EncryptionAlgo_aes
+	}
+	return t.opt.DataKey.EncryptionAlgo
+}
+
 // decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
-func (t *Table) decrypt(data []byte, viaCalloc bool) ([]byte, error) {
+func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind) ([]byte, error) {
+	if t.opt.DataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
+		if len(t.opt.DataKey.Data) != chacha20poly1305.KeySize ||
+			len(data) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
+			return nil, fmt.Errorf("invalid XChaCha20-Poly1305 table block")
+		}
+		ciphertextEnd := len(data) - chacha20poly1305.NonceSizeX
+		nonce := data[ciphertextEnd:]
+		ciphertext := data[:ciphertextEnd]
+		aead, err := chacha20poly1305.NewX(t.opt.DataKey.Data)
+		if err != nil {
+			return nil, err
+		}
+		plaintextSize := len(ciphertext) - aead.Overhead()
+		var dst []byte
+		if viaCalloc {
+			dst = z.Calloc(plaintextSize, "Table.Decrypt")
+		} else {
+			dst = make([]byte, plaintextSize)
+		}
+		plaintext, err := aead.Open(dst[:0], nonce, ciphertext, []byte{byte(kind)})
+		if err != nil {
+			if viaCalloc {
+				z.Free(dst)
+			}
+			return nil, y.Wrapf(err, "while authenticating table block")
+		}
+		return plaintext, nil
+	}
+	if t.opt.DataKey.EncryptionAlgo != pb.EncryptionAlgo_aes {
+		return nil, fmt.Errorf("unsupported table encryption algorithm %d", t.opt.DataKey.EncryptionAlgo)
+	}
+	if len(data) < aes.BlockSize {
+		return nil, fmt.Errorf("truncated AES table block")
+	}
 	// Last BlockSize bytes of the data is the IV.
 	iv := data[len(data)-aes.BlockSize:]
 	// Rest all bytes are data.

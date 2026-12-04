@@ -127,6 +127,14 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 				rerr = y.Wrapf(err, "Error while reading datakey")
 				return
 			}
+			if dk != nil && dk.EncryptionAlgo != tf.EncryptionAlgo {
+				rerr = fmt.Errorf("table %s encryption algorithm differs from its data key", fname)
+				return
+			}
+			if dk == nil && tf.EncryptionAlgo != pb.EncryptionAlgo_aes {
+				rerr = fmt.Errorf("unencrypted table %s declares an encryption algorithm", fname)
+				return
+			}
 			topt := buildTableOptions(db)
 			// Explicitly set Compression and DataKey based on how the table was generated.
 			topt.Compression = tf.Compression
@@ -139,11 +147,14 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 			}
 			t, err := table.OpenTable(mf, topt)
 			if err != nil {
-				if strings.HasPrefix(err.Error(), "CHECKSUM_MISMATCH:") {
+				if strings.HasPrefix(err.Error(), "CHECKSUM_MISMATCH:") &&
+					(dk == nil || dk.EncryptionAlgo == pb.EncryptionAlgo_aes) {
 					db.opt.Errorf(err.Error())
 					db.opt.Errorf("Ignoring table %s", mf.Fd.Name())
 					// Do not set rerr. We will continue without this table.
 				} else {
+					// Authenticated files must fail closed even when the first
+					// visible symptom is a checksum mismatch.
 					rerr = y.Wrapf(err, "Opening table: %q", fname)
 				}
 				return
@@ -1015,7 +1026,7 @@ func buildChangeSet(cd *compactDef, newTables []*table.Table) pb.ManifestChangeS
 	changes := []*pb.ManifestChange{}
 	for _, table := range newTables {
 		changes = append(changes,
-			newCreateChange(table.ID(), cd.nextLevel.level, table.KeyID(), table.CompressionType()))
+			newCreateChange(table.ID(), cd.nextLevel.level, table.KeyID(), table.CompressionType(), table.EncryptionAlgorithm()))
 	}
 	for _, table := range cd.top {
 		// Add a delete change only if the table is not in memory.
@@ -1647,7 +1658,7 @@ func (s *levelsController) addLevel0Table(t *table.Table) error {
 		// the proper order. (That means this update happens before that of some compaction which
 		// deletes the table.)
 		err := s.kv.manifest.addChanges([]*pb.ManifestChange{
-			newCreateChange(t.ID(), 0, t.KeyID(), t.CompressionType()),
+			newCreateChange(t.ID(), 0, t.KeyID(), t.CompressionType(), t.EncryptionAlgorithm()),
 		}, s.kv.opt)
 		if err != nil {
 			return err

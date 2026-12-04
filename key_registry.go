@@ -10,6 +10,7 @@ import (
 	"crypto/aes"
 	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
+	"golang.org/x/crypto/chacha20poly1305"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -46,6 +48,7 @@ type KeyRegistryOptions struct {
 	Dir                           string
 	ReadOnly                      bool
 	EncryptionKey                 []byte
+	EncryptionAlgorithm           EncryptionAlgorithm
 	EncryptionKeyRotationDuration time.Duration
 	InMemory                      bool
 }
@@ -62,6 +65,13 @@ func newKeyRegistry(opt KeyRegistryOptions) *KeyRegistry {
 // OpenKeyRegistry opens key registry if it exists, otherwise it'll create key registry
 // and returns key registry.
 func OpenKeyRegistry(opt KeyRegistryOptions) (*KeyRegistry, error) {
+	if _, err := opt.EncryptionAlgorithm.dataKeyAlgorithm(); err != nil {
+		return nil, err
+	}
+	if opt.EncryptionAlgorithm == EncryptionXChaCha20Poly1305 &&
+		len(opt.EncryptionKey) != chacha20poly1305.KeySize {
+		return nil, y.Wrapf(ErrInvalidEncryptionKey, "XChaCha20-Poly1305 requires a 32-byte key")
+	}
 	// sanity check the encryption key length.
 	if len(opt.EncryptionKey) > 0 {
 		switch len(opt.EncryptionKey) {
@@ -188,9 +198,12 @@ func (kri *keyRegistryIterator) next() (*pb.DataKey, error) {
 	if err = proto.Unmarshal(data, dataKey); err != nil {
 		return nil, y.Wrapf(err, "While unmarshal of datakey in keyRegistryIterator.next")
 	}
+	if !validDataKeyAlgorithm(dataKey.EncryptionAlgo) {
+		return nil, fmt.Errorf("unsupported data-key encryption algorithm %d", dataKey.EncryptionAlgo)
+	}
 	if len(kri.encryptionKey) > 0 {
 		// Decrypt the key if the storage key exists.
-		if dataKey.Data, err = y.XORBlockAllocate(dataKey.Data, kri.encryptionKey, dataKey.Iv); err != nil {
+		if dataKey.Data, err = unwrapDataKey(dataKey, kri.encryptionKey); err != nil {
 			return nil, y.Wrapf(err, "While decrypting datakey in keyRegistryIterator.next")
 		}
 	}
@@ -307,13 +320,27 @@ func (kr *KeyRegistry) LatestDataKey() (*pb.DataKey, error) {
 		// nil is for no encryption.
 		return nil, nil
 	}
+	if kr.opt.ReadOnly {
+		// Opening existing tables must never rotate or write the registry. The
+		// table's persisted key ID determines its cipher independently.
+		kr.RLock()
+		defer kr.RUnlock()
+		return kr.dataKeys[kr.nextKeyID], nil
+	}
+	selectedAlgorithm, err := kr.opt.EncryptionAlgorithm.dataKeyAlgorithm()
+	if err != nil {
+		return nil, err
+	}
 	// validKey return datakey if the last generated key duration less than
 	// rotation duration.
 	validKey := func() (*pb.DataKey, bool) {
 		// Time difference from the last generated time.
 		diff := time.Since(time.Unix(kr.lastCreated, 0))
 		if diff < kr.opt.EncryptionKeyRotationDuration {
-			return kr.dataKeys[kr.nextKeyID], true
+			key := kr.dataKeys[kr.nextKeyID]
+			if key != nil && key.EncryptionAlgo == selectedAlgorithm {
+				return key, true
+			}
 		}
 		return nil, false
 	}
@@ -333,8 +360,11 @@ func (kr *KeyRegistry) LatestDataKey() (*pb.DataKey, error) {
 		return key, nil
 	}
 	k := make([]byte, len(kr.opt.EncryptionKey))
-	iv, err := y.GenerateIV()
-	if err != nil {
+	iv := make([]byte, aes.BlockSize)
+	if selectedAlgorithm == pb.EncryptionAlgo_xchacha20_poly1305 {
+		iv = make([]byte, chacha20poly1305.NonceSizeX)
+	}
+	if _, err := rand.Read(iv); err != nil {
 		return nil, err
 	}
 	_, err = rand.Read(k)
@@ -344,10 +374,11 @@ func (kr *KeyRegistry) LatestDataKey() (*pb.DataKey, error) {
 	// Otherwise Increment the KeyID and generate new datakey.
 	kr.nextKeyID++
 	dk := &pb.DataKey{
-		KeyId:     kr.nextKeyID,
-		Data:      k,
-		CreatedAt: time.Now().Unix(),
-		Iv:        iv,
+		KeyId:          kr.nextKeyID,
+		Data:           k,
+		CreatedAt:      time.Now().Unix(),
+		Iv:             iv,
+		EncryptionAlgo: selectedAlgorithm,
 	}
 	// Don't store the datakey on file if badger is running in InMemory mode.
 	if !kr.opt.InMemory {
@@ -378,37 +409,76 @@ func (kr *KeyRegistry) Close() error {
 
 // storeDataKey stores datakey in an encrypted format in the given buffer. If storage key preset.
 func storeDataKey(buf *bytes.Buffer, storageKey []byte, k *pb.DataKey) error {
-	// xor will encrypt the IV and xor with the given data.
-	// It'll used for both encryption and decryption.
-	xor := func() error {
-		if len(storageKey) == 0 {
-			return nil
-		}
+	persisted := proto.Clone(k).(*pb.DataKey)
+	if len(storageKey) > 0 {
 		var err error
-		k.Data, err = y.XORBlockAllocate(k.Data, storageKey, k.Iv)
-		return err
-	}
-	// In memory datakey will be plain text so encrypting before storing to the disk.
-	var err error
-	if err = xor(); err != nil {
-		return y.Wrapf(err, "Error while encrypting datakey in storeDataKey")
-	}
-	var data []byte
-	if data, err = proto.Marshal(k); err != nil {
-		err = y.Wrapf(err, "Error while marshaling datakey in storeDataKey")
-		var err2 error
-		// decrypting the datakey back.
-		if err2 = xor(); err2 != nil {
-			return y.Wrapf(err, "%s",
-				y.Wrapf(err2, "Error while decrypting datakey in storeDataKey").Error())
+		persisted.Data, err = wrapDataKey(k, storageKey)
+		if err != nil {
+			return y.Wrapf(err, "Error while encrypting datakey in storeDataKey")
 		}
-		return err
+	}
+	data, err := proto.Marshal(persisted)
+	if err != nil {
+		return y.Wrapf(err, "Error while marshaling datakey in storeDataKey")
 	}
 	var lenCrcBuf [8]byte
 	binary.BigEndian.PutUint32(lenCrcBuf[0:4], uint32(len(data)))
 	binary.BigEndian.PutUint32(lenCrcBuf[4:8], crc32.Checksum(data, y.CastagnoliCrcTable))
 	y.Check2(buf.Write(lenCrcBuf[:]))
 	y.Check2(buf.Write(data))
-	// Decrypting the datakey back since we're using the pointer.
-	return xor()
+	return nil
+}
+
+func dataKeyAssociatedData(key *pb.DataKey) [20]byte {
+	var data [20]byte
+	binary.BigEndian.PutUint64(data[:8], key.KeyId)
+	binary.BigEndian.PutUint64(data[8:16], uint64(key.CreatedAt))
+	binary.BigEndian.PutUint32(data[16:], uint32(key.EncryptionAlgo))
+	return data
+}
+
+func wrapDataKey(key *pb.DataKey, master []byte) ([]byte, error) {
+	switch key.EncryptionAlgo {
+	case pb.EncryptionAlgo_aes:
+		if len(key.Iv) != aes.BlockSize {
+			return nil, fmt.Errorf("AES data-key IV must be %d bytes", aes.BlockSize)
+		}
+		return y.XORBlockAllocate(key.Data, master, key.Iv)
+	case pb.EncryptionAlgo_xchacha20_poly1305:
+		if len(master) != chacha20poly1305.KeySize || len(key.Iv) != chacha20poly1305.NonceSizeX {
+			return nil, fmt.Errorf("invalid XChaCha20-Poly1305 key or nonce size")
+		}
+		aead, err := chacha20poly1305.NewX(master)
+		if err != nil {
+			return nil, err
+		}
+		associated := dataKeyAssociatedData(key)
+		return aead.Seal(nil, key.Iv, key.Data, associated[:]), nil
+	default:
+		return nil, fmt.Errorf("unsupported data-key encryption algorithm %d", key.EncryptionAlgo)
+	}
+}
+
+func unwrapDataKey(key *pb.DataKey, master []byte) ([]byte, error) {
+	switch key.EncryptionAlgo {
+	case pb.EncryptionAlgo_aes:
+		if len(key.Iv) != aes.BlockSize {
+			return nil, fmt.Errorf("AES data-key IV must be %d bytes", aes.BlockSize)
+		}
+		return y.XORBlockAllocate(key.Data, master, key.Iv)
+	case pb.EncryptionAlgo_xchacha20_poly1305:
+		if len(master) != chacha20poly1305.KeySize ||
+			len(key.Iv) != chacha20poly1305.NonceSizeX ||
+			len(key.Data) < chacha20poly1305.Overhead {
+			return nil, fmt.Errorf("invalid XChaCha20-Poly1305 data-key record")
+		}
+		aead, err := chacha20poly1305.NewX(master)
+		if err != nil {
+			return nil, err
+		}
+		associated := dataKeyAssociatedData(key)
+		return aead.Open(nil, key.Iv, key.Data, associated[:])
+	default:
+		return nil, fmt.Errorf("unsupported data-key encryption algorithm %d", key.EncryptionAlgo)
+	}
 }
