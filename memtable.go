@@ -316,12 +316,17 @@ func (lf *logFile) encodeEntry(buf *bytes.Buffer, e *Entry, offset uint32) (int,
 	y.Check2(writer.Write(headerEnc[:sz]))
 	// we'll encrypt only key and value.
 	if lf.encryptionEnabled() {
-		eBuf := make([]byte, 0, len(e.Key)+len(e.Value)+lf.entryEncryptionOverhead())
-		eBuf = append(eBuf, e.Key...)
-		eBuf = append(eBuf, e.Value...)
-		if err := lf.encryptKV(writer, eBuf, offset, headerEnc[:sz]); err != nil {
+		// Reserve the full entry before borrowing the buffer. The next write
+		// publishes the ciphertext and feeds those same bytes to the CRC.
+		buf.Grow(len(e.Key) + len(e.Value) + lf.entryEncryptionOverhead() + crc32.Size)
+		kv := append(buf.AvailableBuffer(), e.Key...)
+		kv = append(kv, e.Value...)
+		sealed, err := lf.encryptKVInPlace(kv, offset, headerEnc[:sz])
+		if err != nil {
+			clear(kv)
 			return 0, y.Wrapf(err, "Error while encoding entry for vlog.")
 		}
+		y.Check2(writer.Write(sealed))
 	} else {
 		// Encryption is disabled so writing directly to the buffer.
 		y.Check2(writer.Write(e.Key))
@@ -439,27 +444,25 @@ func (lf *logFile) xchachaNonce(offset uint32) [chacha20poly1305.NonceSizeX]byte
 	return nonce
 }
 
-func (lf *logFile) encryptKV(writer io.Writer, data []byte, offset uint32, header []byte) error {
+// encryptKVInPlace encrypts an entry in writer-owned storage. The caller
+// reserves the authentication tag capacity before handing over the slice.
+func (lf *logFile) encryptKVInPlace(data []byte, offset uint32, header []byte) ([]byte, error) {
 	switch lf.dataKey.EncryptionAlgo {
 	case pb.EncryptionAlgo_aes:
-		return y.XORBlockStream(writer, data, lf.dataKey.Data, lf.generateIV(offset))
+		err := y.XORBlock(data, data, lf.dataKey.Data, lf.generateIV(offset))
+		return data, err
 	case pb.EncryptionAlgo_xchacha20_poly1305:
 		if len(lf.dataKey.Data) != chacha20poly1305.KeySize {
-			return fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
+			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
 		}
 		aead, err := chacha20poly1305.NewX(lf.dataKey.Data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		nonce := lf.xchachaNonce(offset)
-		sealed := aead.Seal(data[:0], nonce[:], data, header)
-		n, err := writer.Write(sealed)
-		if err == nil && n != len(sealed) {
-			return io.ErrShortWrite
-		}
-		return err
+		return aead.Seal(data[:0], nonce[:], data, header), nil
 	default:
-		return fmt.Errorf("unsupported log encryption algorithm %d", lf.dataKey.EncryptionAlgo)
+		return nil, fmt.Errorf("unsupported log encryption algorithm %d", lf.dataKey.EncryptionAlgo)
 	}
 }
 
