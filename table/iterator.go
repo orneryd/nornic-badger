@@ -384,8 +384,12 @@ func (itr *Iterator) Value() (ret y.ValueStruct) {
 // ValueCopy copies the current value and returns it as decoded
 // ValueStruct.
 func (itr *Iterator) ValueCopy() (ret y.ValueStruct) {
-	dst := y.Copy(itr.bi.val)
-	ret.Decode(dst)
+	return itr.ValueCopyInto(nil)
+}
+
+// ValueCopyInto detaches the current value from the iterator using dst as scratch.
+func (itr *Iterator) ValueCopyInto(dst []byte) (ret y.ValueStruct) {
+	ret.Decode(y.SafeCopy(dst, itr.bi.val))
 	return
 }
 

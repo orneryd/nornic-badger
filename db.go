@@ -790,6 +790,10 @@ func (db *DB) getMemTables() ([]*memTable, func()) {
 // for "fooX" in all the levels of the LSM tree. This is expensive but it
 // removes the overhead of handling move keys completely.
 func (db *DB) get(key []byte) (y.ValueStruct, error) {
+	return db.getWithScratch(key, nil)
+}
+
+func (db *DB) getWithScratch(key []byte, scratch *pointSSTScratch) (y.ValueStruct, error) {
 	if db.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
 	}
@@ -815,7 +819,7 @@ func (db *DB) get(key []byte) (y.ValueStruct, error) {
 			maxVs = vs
 		}
 	}
-	return db.lc.get(key, maxVs, 0)
+	return db.lc.get(key, maxVs, 0, scratch)
 }
 
 var requestPool = sync.Pool{
