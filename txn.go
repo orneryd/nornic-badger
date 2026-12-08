@@ -434,14 +434,15 @@ func (txn *Txn) Delete(key []byte) error {
 // Get looks for key and returns corresponding Item.
 // If key is not found, ErrKeyNotFound is returned.
 func (txn *Txn) Get(key []byte) (*Item, error) {
-	return txn.get(key, nil)
+	return txn.get(key, nil, nil)
 }
 
 // PointReader reuses scratch across sequential point lookups. Its zero value
 // is ready to use. A returned item and its bytes expire at the next Get call.
 // Use a separate reader per goroutine and do not retain the returned item.
 type PointReader struct {
-	item Item
+	item       Item
+	sstScratch pointSSTScratch
 }
 
 // Get reads at txn's snapshot using the same conflict tracking as Txn.Get.
@@ -450,10 +451,10 @@ func (r *PointReader) Get(txn *Txn, key []byte) (*Item, error) {
 	r.item.val = nil
 	r.item.txn = nil
 	r.item.status = 0
-	return txn.get(key, &r.item)
+	return txn.get(key, &r.item, &r.sstScratch)
 }
 
-func (txn *Txn) get(key []byte, item *Item) (*Item, error) {
+func (txn *Txn) get(key []byte, item *Item, scratch *pointSSTScratch) (*Item, error) {
 	if len(key) == 0 {
 		return nil, ErrEmptyKey
 	} else if txn.discarded {
@@ -490,7 +491,7 @@ func (txn *Txn) get(key []byte, item *Item) (*Item, error) {
 
 	var seekStorage [96]byte
 	seek := y.AppendKeyWithTs(seekStorage[:0], key, txn.readTs)
-	vs, err := txn.db.get(seek)
+	vs, err := txn.db.getWithScratch(seek, scratch)
 	if err != nil {
 		return nil, y.Wrapf(err, "DB::Get key: %q", key)
 	}

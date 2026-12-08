@@ -305,7 +305,7 @@ func (s *levelHandler) getTableForKey(key []byte) ([]*table.Table, func() error)
 }
 
 // get returns value for a given key or the key after that. If not found, return nil.
-func (s *levelHandler) get(key []byte) (y.ValueStruct, error) {
+func (s *levelHandler) get(key []byte, scratch *[]byte) (y.ValueStruct, error) {
 	tables, decr := s.getTableForKey(key)
 	keyNoTs := y.ParseKey(key)
 
@@ -327,7 +327,12 @@ func (s *levelHandler) get(key []byte) (y.ValueStruct, error) {
 		}
 		if y.SameKey(key, it.Key()) {
 			if version := y.ParseTs(it.Key()); maxVs.Version < version {
-				maxVs = it.ValueCopy()
+				if scratch == nil {
+					maxVs = it.ValueCopy()
+				} else {
+					maxVs = it.ValueCopyInto(*scratch)
+					*scratch = maxVs.Value
+				}
 				maxVs.Version = version
 			}
 		}

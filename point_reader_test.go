@@ -65,3 +65,58 @@ func TestPointReaderSnapshotAndConflict(t *testing.T) {
 		t.Fatalf("discarded transaction: %v", err)
 	}
 }
+
+func TestPointReaderScratchFindsSnapshotAcrossLSM(t *testing.T) {
+	opts := DefaultOptions(t.TempDir()).WithLogger(nil)
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(key string, value []byte) {
+		t.Helper()
+		if err := db.Update(func(txn *Txn) error { return txn.Set([]byte(key), value) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := bytes.Repeat([]byte("first"), 128)
+	other := bytes.Repeat([]byte("second"), 171)
+	write("first", first)
+	write("other", other)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx := db.NewTransaction(false)
+	defer tx.Discard()
+	write("first", []byte("newer than the snapshot"))
+	var point PointReader
+	for _, key := range []string{"first", "other", "first"} {
+		regular, err := tx.Get([]byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := regular.ValueCopy(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reused, err := point.Get(tx, []byte(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reused.Value(func(got []byte) error {
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("point reader disagreed for %s", key)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(point.sstScratch.winner)+len(point.sstScratch.candidate) == 0 {
+		t.Fatal("point reads did not use the SST scratch")
+	}
+}

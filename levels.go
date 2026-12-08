@@ -1711,10 +1711,17 @@ func (s *levelsController) close() error {
 	return y.Wrap(err, "levelsController.Close")
 }
 
+// pointSSTScratch separates the best value found so far from the level
+// currently being read. Searching another level can overwrite its candidate.
+type pointSSTScratch struct {
+	candidate []byte
+	winner    []byte
+}
+
 // get searches for a given key in all the levels of the LSM tree. It returns
 // key version <= the expected version (version in key). If not found,
 // it returns an empty y.ValueStruct.
-func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) (
+func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int, scratch *pointSSTScratch) (
 	y.ValueStruct, error) {
 	if s.kv.IsClosed() {
 		return y.ValueStruct{}, ErrDBClosed
@@ -1730,7 +1737,11 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		if h.level < startLevel {
 			continue
 		}
-		vs, err := h.get(key) // Calls h.RLock() and h.RUnlock().
+		var candidate *[]byte
+		if scratch != nil {
+			candidate = &scratch.candidate
+		}
+		vs, err := h.get(key, candidate) // Calls h.RLock() and h.RUnlock().
 		if err != nil {
 			return y.ValueStruct{}, y.Wrapf(err, "get key: %q", string(key))
 		}
@@ -1743,6 +1754,9 @@ func (s *levelsController) get(key []byte, maxVs y.ValueStruct, startLevel int) 
 		}
 		if maxVs.Version < vs.Version {
 			maxVs = vs
+			if scratch != nil {
+				scratch.winner, scratch.candidate = scratch.candidate, scratch.winner
+			}
 		}
 	}
 	if len(maxVs.Value) > 0 {
