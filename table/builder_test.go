@@ -128,6 +128,26 @@ func TestTableIndex(t *testing.T) {
 	}
 }
 
+// BenchmarkBuildIndex measures just the final index serialization for small and large SSTs.
+func BenchmarkBuildIndex(b *testing.B) {
+	for _, blocks := range []int{1, 64, 4096, 65536} {
+		b.Run(fmt.Sprintf("%d_blocks", blocks), func(b *testing.B) {
+			var builder Builder
+			for i := 0; i < blocks; i++ {
+				key := []byte(fmt.Sprintf("namespace-%016x", i))
+				builder.blockList = append(builder.blockList, &bblock{baseKey: key, end: 4096})
+				builder.lenOffsets += uint32((len(key)+3)&^3) + 40
+			}
+			bloom := make([]byte, blocks*8)
+			b.ReportAllocs()
+			for b.Loop() {
+				builder.onDiskSize = 0
+				builder.buildIndex(bloom)
+			}
+		})
+	}
+}
+
 func TestInvalidCompression(t *testing.T) {
 	keyPrefix := "key"
 	opts := Options{BlockSize: 4 << 10, Compression: options.ZSTD}
