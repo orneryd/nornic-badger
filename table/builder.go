@@ -588,7 +588,13 @@ func (b *Builder) compressData(data []byte) ([]byte, error) {
 }
 
 func (b *Builder) buildIndex(bloom []byte) ([]byte, uint32) {
-	builder := fbs.NewBuilder(3 << 20)
+	// lenOffsets already accounts for aligned base keys and per-block metadata.
+	// Allow room for root fields, then round up for FlatBuffers alignment.
+	// Large indexes start at the historical reservation and grow as needed.
+	const maxInitialIndexSize = 3 << 20
+	estimate := uint64(b.lenOffsets) + uint64(len(bloom)) + 256
+	initialSize := min((estimate+7)&^uint64(7), maxInitialIndexSize)
+	builder := fbs.NewBuilder(int(initialSize))
 
 	boList, dataSize := b.writeBlockOffsets(builder)
 	// Write block offset vector the the idxBuilder.
