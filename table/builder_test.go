@@ -6,6 +6,7 @@
 package table
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -295,4 +296,26 @@ func TestEmptyBuilder(t *testing.T) {
 	defer b.Close()
 	require.Equal(t, []byte{}, b.Finish())
 
+}
+
+func TestOversizedValueKeepsBlockThroughFooter(t *testing.T) {
+	for _, n := range []int{128, 4 << 10, 64 << 10, 192 << 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			opts := getTestTableOptions()
+			opts.Compression = options.None
+			b := NewTableBuilder(opts)
+			defer b.Close()
+			value := bytes.Repeat([]byte("x"), n)
+			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: value}, 0)
+			before := b.curBlock.data
+			oldEnd := b.curBlock.end
+			old := bytes.Clone(before[:oldEnd])
+			b.finishBlock()
+			require.Len(t, b.blockList, 1)
+			block := b.blockList[0]
+			require.Equal(t, old, block.data[:oldEnd])
+			require.Greater(t, block.end, oldEnd)
+			require.True(t, &before[0] == &block.data[0], "footer replaced a %d-byte block", len(before))
+		})
+	}
 }

@@ -94,14 +94,13 @@ type Builder struct {
 func (b *Builder) allocate(need int) []byte {
 	bb := b.curBlock
 	if len(bb.data[bb.end:]) < need {
-		// We need to reallocate. 1GB is the max size that the allocator can allocate.
-		// While reallocating, if doubling exceeds that limit, then put the upper bound on it.
-		sz := 2 * len(bb.data)
-		if sz > (1 << 30) {
-			sz = 1 << 30
-		}
-		if bb.end+need > sz {
-			sz = bb.end + need
+		// A single large entry may exceed the target block size. Leave room
+		// for its offsets and checksum so finishing it does not copy it again.
+		const maxAlloc = 1 << 30
+		required := bb.end + need
+		sz := max(2*min(len(bb.data), maxAlloc/2), required)
+		if required <= maxAlloc-padding {
+			sz = max(sz, required+padding)
 		}
 		tmp := b.alloc.Allocate(sz)
 		copy(tmp, bb.data)
