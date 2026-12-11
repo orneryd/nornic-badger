@@ -6,6 +6,7 @@
 package table
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
+	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 func TestTableIndex(t *testing.T) {
@@ -295,4 +297,42 @@ func TestEmptyBuilder(t *testing.T) {
 	defer b.Close()
 	require.Equal(t, []byte{}, b.Finish())
 
+}
+
+func TestBlockGrowthAtAllocatorLimit(t *testing.T) {
+	limit := new(z.Allocator).MaxAlloc()
+	for _, remaining := range []int{padding + 1, padding, padding - 1, 20, 1, 0} {
+		required := limit - remaining
+		require.Equal(t, required+min(remaining, padding), blockGrowthSize(4096, required, limit))
+	}
+	// An oversized request must still reach the allocator and be rejected.
+	require.Equal(t, limit+1, blockGrowthSize(4096, limit+1, limit))
+}
+
+func TestBlockKeepsStorageThroughFooter(t *testing.T) {
+	for _, n := range []int{128, 4 << 10, (4 << 10) + padding, 64 << 10, 192 << 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			opts := getTestTableOptions()
+			opts.Compression = options.None
+			b := NewTableBuilder(opts)
+			defer b.Close()
+			value := bytes.Repeat([]byte("x"), n)
+			initial := b.curBlock.data
+			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: value}, 0)
+			before := b.curBlock.data
+			if n <= opts.BlockSize {
+				require.Same(t, &initial[0], &before[0], "small entry fits the initial block")
+			} else {
+				require.NotSame(t, &initial[0], &before[0], "oversized entry grows the block")
+			}
+			oldEnd := b.curBlock.end
+			old := bytes.Clone(before[:oldEnd])
+			b.finishBlock()
+			require.Len(t, b.blockList, 1)
+			block := b.blockList[0]
+			require.Equal(t, old, block.data[:oldEnd])
+			require.Greater(t, block.end, oldEnd)
+			require.True(t, &before[0] == &block.data[0], "footer replaced a %d-byte block", len(before))
+		})
+	}
 }

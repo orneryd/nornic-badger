@@ -42,9 +42,10 @@ func TestXChaChaTableCipherAuthenticatesBlocks(t *testing.T) {
 	require.Error(t, err)
 	_, err = table.decrypt(encoded[:chacha20poly1305.NonceSizeX], false, encryptedDataBlock, 0)
 	require.Error(t, err)
-	wrongKey := *key
-	wrongKey.Data = bytes.Repeat([]byte{0x82}, chacha20poly1305.KeySize)
-	table.opt.DataKey = &wrongKey
+	table.opt.DataKey = &pb.DataKey{
+		EncryptionAlgo: key.EncryptionAlgo,
+		Data:           bytes.Repeat([]byte{0x82}, chacha20poly1305.KeySize),
+	}
 	_, err = table.decrypt(encoded, false, encryptedDataBlock, 0)
 	require.Error(t, err)
 	table.opt.DataKey = key

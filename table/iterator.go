@@ -8,6 +8,8 @@ package table
 import (
 	"bytes"
 	"fmt"
+	"github.com/dgraph-io/badger/v4/options"
+	"github.com/dgraph-io/ristretto/v2/z"
 	"io"
 	"sort"
 
@@ -163,10 +165,11 @@ func (itr *blockIterator) prev() {
 
 // Iterator is an iterator for a Table.
 type Iterator struct {
-	t    *Table
-	bpos int
-	bi   blockIterator
-	err  error
+	decryptScratch []byte
+	t              *Table
+	bpos           int
+	bi             blockIterator
+	err            error
 
 	// Internally, Iterator is bidirectional. However, we only expose the
 	// unidirectional functionality for now.
@@ -182,8 +185,14 @@ func (t *Table) NewIterator(opt int) *Iterator {
 
 // Close closes the iterator (and it must be called).
 func (itr *Iterator) Close() error {
-	itr.bi.Close()
+	itr.releaseBlockBuffers()
 	return itr.t.DecrRef()
+}
+
+func (itr *Iterator) releaseBlockBuffers() {
+	itr.bi.Close()
+	itr.bi = blockIterator{}
+	itr.decryptScratch = nil
 }
 
 func (itr *Iterator) reset() {
@@ -200,6 +209,27 @@ func (itr *Iterator) useCache() bool {
 	return itr.opt&NOCACHE == 0
 }
 
+func (itr *Iterator) readBlock(idx int) (*Block, error) {
+	if itr.useCache() {
+		return itr.t.block(idx, true)
+	}
+	return itr.t.readBlock(idx, false, &itr.decryptScratch, nil)
+}
+
+// advanceBlock is called only after sequential iteration exhausts the current block.
+func (itr *Iterator) advanceBlock() (*Block, error) {
+	if itr.useCache() || itr.t.opt.Compression != options.Snappy || itr.bi.block == nil {
+		return itr.readBlock(itr.bpos)
+	}
+	// Transfer the exhausted block before reading its successor. A cache hit
+	// or a larger successor leaves the unused allocation for us to free.
+	spare := itr.bi.block.release(true)
+	itr.bi.block = nil
+	block, err := itr.t.readBlock(itr.bpos, false, &itr.decryptScratch, &spare)
+	z.Free(spare)
+	return block, err
+}
+
 func (itr *Iterator) seekToFirst() {
 	numBlocks := itr.t.offsetsLength()
 	if numBlocks == 0 {
@@ -207,7 +237,7 @@ func (itr *Iterator) seekToFirst() {
 		return
 	}
 	itr.bpos = 0
-	block, err := itr.t.block(itr.bpos, itr.useCache())
+	block, err := itr.readBlock(itr.bpos)
 	if err != nil {
 		itr.err = err
 		return
@@ -226,7 +256,7 @@ func (itr *Iterator) seekToLast() {
 		return
 	}
 	itr.bpos = numBlocks - 1
-	block, err := itr.t.block(itr.bpos, itr.useCache())
+	block, err := itr.readBlock(itr.bpos)
 	if err != nil {
 		itr.err = err
 		return
@@ -240,7 +270,7 @@ func (itr *Iterator) seekToLast() {
 
 func (itr *Iterator) seekHelper(blockIdx int, key []byte) {
 	itr.bpos = blockIdx
-	block, err := itr.t.block(blockIdx, itr.useCache())
+	block, err := itr.readBlock(blockIdx)
 	if err != nil {
 		itr.err = err
 		return
@@ -317,7 +347,7 @@ func (itr *Iterator) next() {
 	}
 
 	if len(itr.bi.data) == 0 {
-		block, err := itr.t.block(itr.bpos, itr.useCache())
+		block, err := itr.advanceBlock()
 		if err != nil {
 			itr.err = err
 			return
@@ -347,7 +377,7 @@ func (itr *Iterator) prev() {
 	}
 
 	if len(itr.bi.data) == 0 {
-		block, err := itr.t.block(itr.bpos, itr.useCache())
+		block, err := itr.advanceBlock()
 		if err != nil {
 			itr.err = err
 			return
@@ -455,6 +485,11 @@ func NewConcatIterator(tbls []*Table, opt int) *ConcatIterator {
 }
 
 func (s *ConcatIterator) setIdx(idx int) {
+	// Re-entering a child always starts with Seek or Rewind. A no-cache
+	// compaction scan needs block storage only for the active table.
+	if s.cur != nil && idx != s.idx && s.options&NOCACHE != 0 {
+		s.cur.releaseBlockBuffers()
+	}
 	s.idx = idx
 	if idx < 0 || idx >= len(s.iters) {
 		s.cur = nil

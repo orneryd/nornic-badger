@@ -33,8 +33,8 @@ const (
 	KB = 1024
 	MB = KB * 1024
 
-	// When a block is encrypted, it's length increases. We add 256 bytes of padding to
-	// handle cases when block size increases. This is an approximate number.
+	// Leave room for entry offsets and checksum when growing a block, and for
+	// the IV or nonce and authentication tag when encrypting a finished block.
 	padding = 256
 )
 
@@ -94,21 +94,20 @@ type Builder struct {
 func (b *Builder) allocate(need int) []byte {
 	bb := b.curBlock
 	if len(bb.data[bb.end:]) < need {
-		// We need to reallocate. 1GB is the max size that the allocator can allocate.
-		// While reallocating, if doubling exceeds that limit, then put the upper bound on it.
-		sz := 2 * len(bb.data)
-		if sz > (1 << 30) {
-			sz = 1 << 30
-		}
-		if bb.end+need > sz {
-			sz = bb.end + need
-		}
-		tmp := b.alloc.Allocate(sz)
+		tmp := b.alloc.Allocate(blockGrowthSize(len(bb.data), bb.end+need, b.alloc.MaxAlloc()))
 		copy(tmp, bb.data)
 		bb.data = tmp
 	}
 	bb.end += need
 	return bb.data[bb.end-need : bb.end]
+}
+
+func blockGrowthSize(current, required, limit int) int {
+	if required >= limit {
+		return required // The allocator rejects requests larger than its limit.
+	}
+	// Near the ceiling, reserve as much footer space as the allocator permits.
+	return max(2*min(current, limit/2), required+min(padding, limit-required))
 }
 
 // append appends to curBlock.data
@@ -192,7 +191,9 @@ func (b *Builder) handleBlock() {
 			blockBuf = out
 		}
 		if b.shouldEncrypt() {
-			out, err := b.encrypt(blockBuf, encryptedDataBlock, item.ordinal)
+			// Compression has consumed the raw block, or blockBuf starts at
+			// item.data[0] and both ciphers can encrypt it in place.
+			out, err := b.encryptInto(blockBuf, item.data, encryptedDataBlock, item.ordinal)
 			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
 			blockBuf = out
 		}
@@ -519,6 +520,17 @@ func (b *Builder) Opts() *Options {
 // encrypt will encrypt the given data and appends IV to the end of the encrypted data.
 // This should be only called only after checking shouldEncrypt method.
 func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	return b.encryptInto(data, nil, kind, ordinal)
+}
+
+// reusable is the block's owned length and must start at data[0] or be disjoint from data.
+func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	output := func(size int) []byte {
+		if size <= len(reusable) {
+			return reusable[:size:size]
+		}
+		return b.alloc.Allocate(size)
+	}
 	if b.DataKey().EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(b.DataKey().Data) != chacha20poly1305.KeySize {
 			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
@@ -531,7 +543,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 		if err != nil {
 			return nil, err
 		}
-		dst := b.alloc.Allocate(len(data) + aead.Overhead() + len(nonce))
+		dst := output(len(data) + aead.Overhead() + len(nonce))
 		aad := encryptedRecordAAD(kind, ordinal)
 		sealed := aead.Seal(dst[:0], nonce[:], data, aad[:])
 		copy(dst[len(sealed):], nonce[:])
@@ -545,7 +557,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 		return data, y.Wrapf(err, "Error while generating IV in Builder.encrypt")
 	}
 	needSz := len(data) + len(iv)
-	dst := b.alloc.Allocate(needSz)
+	dst := output(needSz)
 
 	if err = y.XORBlock(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
 		return data, y.Wrapf(err, "Error while encrypting in Builder.encrypt")

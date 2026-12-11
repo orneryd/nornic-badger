@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -213,25 +214,33 @@ func (b *Block) incrRef() bool {
 		}
 	}
 }
+
+// Bound the two temporary buffers that a sequential iterator can reuse.
+const maxIteratorBlockBuffer = 128 << 10
+
 func (b *Block) decrRef() {
+	b.release(false)
+}
+
+// release transfers owned bytes only on the last reference of a retiring block.
+func (b *Block) release(recycle bool) []byte {
 	if b == nil {
-		return
+		return nil
 	}
 
-	// Insert the []byte into pool only if the block is reusable. When a block
-	// is reusable a new []byte is used for decompression and this []byte can
-	// be reused.
-	// In case of an uncompressed block, the []byte is a reference to the
-	// table.mmap []byte slice. Any attempt to write data to the mmap []byte
-	// will lead to SEGFAULT.
+	// An uncompressed block can reference the mmap. Only the last owner of
+	// an allocator-backed block may transfer or free its storage.
 	if b.ref.Add(-1) == 0 {
+		NumBlocks.Add(-1)
 		if b.freeMe {
+			if recycle && cap(b.data) > 0 && cap(b.data) <= maxIteratorBlockBuffer {
+				return b.data[:cap(b.data)]
+			}
 			z.Free(b.data)
 		}
-		NumBlocks.Add(-1)
-		// blockPool.Put(&b.data)
 	}
 	y.AssertTrue(b.ref.Load() >= 0)
+	return nil
 }
 func (b *Block) size() int64 {
 	return int64(3*intSize /* Size of the offset, entriesIndexStart and chkLen */ +
@@ -529,6 +538,10 @@ func (t *Table) offsets(ko *fb.BlockOffset, i int) bool {
 // slice stored in the block will be reused when the ref becomes zero. The
 // caller should release the block by calling block.decrRef() on it.
 func (t *Table) block(idx int, useCache bool) (*Block, error) {
+	return t.readBlock(idx, useCache, nil, nil)
+}
+
+func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Block, error) {
 	y.AssertTruef(idx >= 0, "idx=%d", idx)
 	if idx >= t.offsetsLength() {
 		return nil, errors.New("block out of index")
@@ -562,14 +575,21 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 
 	if t.shouldDecrypt() {
 		// Decrypt the block if it is encrypted.
-		if blk.data, err = t.decrypt(blk.data, true, encryptedDataBlock, uint32(idx)); err != nil {
+		var temporary []byte
+		if scratch != nil && t.opt.Compression != options.None && len(blk.data) > 0 && len(blk.data) <= maxIteratorBlockBuffer {
+			if cap(*scratch) < len(blk.data) {
+				*scratch = make([]byte, 1<<bits.Len(uint(len(blk.data)-1)))
+			}
+			temporary = (*scratch)[:len(blk.data):len(blk.data)]
+		}
+		if blk.data, err = t.decryptInto(blk.data, temporary == nil, encryptedDataBlock, uint32(idx), temporary); err != nil {
 			return nil, err
 		}
-		// blk.data is allocated via Calloc. So, do free.
-		blk.freeMe = true
+		// Decompression consumes the iterator-owned plaintext synchronously.
+		blk.freeMe = temporary == nil
 	}
 
-	if err = t.decompress(blk); err != nil {
+	if err = t.decompressInto(blk, spare); err != nil {
 		return nil, y.Wrapf(err,
 			"failed to decode compressed data in file: %s at offset: %d, len: %d",
 			t.Filename(), blk.offset, ko.Len())
@@ -754,6 +774,19 @@ func (t *Table) EncryptionAlgorithm() pb.EncryptionAlgo {
 
 // decrypt decrypts the given data. It should be called only after checking shouldDecrypt.
 func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	return t.decryptInto(data, viaCalloc, kind, ordinal, nil)
+}
+
+func (t *Table) decryptInto(data []byte, viaCalloc bool, kind encryptedRecordKind, ordinal uint32, scratch []byte) ([]byte, error) {
+	dstFor := func(size int) []byte {
+		if scratch != nil {
+			return scratch[:size:size]
+		}
+		if viaCalloc {
+			return z.Calloc(size, "Table.Decrypt")
+		}
+		return make([]byte, size)
+	}
 	if t.opt.DataKey.EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(t.opt.DataKey.Data) != chacha20poly1305.KeySize ||
 			len(data) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
@@ -767,12 +800,7 @@ func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, o
 			return nil, err
 		}
 		plaintextSize := len(ciphertext) - aead.Overhead()
-		var dst []byte
-		if viaCalloc {
-			dst = z.Calloc(plaintextSize, "Table.Decrypt")
-		} else {
-			dst = make([]byte, plaintextSize)
-		}
+		dst := dstFor(plaintextSize)
 		aad := encryptedRecordAAD(kind, ordinal)
 		plaintext, err := aead.Open(dst[:0], nonce, ciphertext, aad[:])
 		if err != nil {
@@ -794,13 +822,11 @@ func (t *Table) decrypt(data []byte, viaCalloc bool, kind encryptedRecordKind, o
 	// Rest all bytes are data.
 	data = data[:len(data)-aes.BlockSize]
 
-	var dst []byte
-	if viaCalloc {
-		dst = z.Calloc(len(data), "Table.Decrypt")
-	} else {
-		dst = make([]byte, len(data))
-	}
+	dst := dstFor(len(data))
 	if err := y.XORBlock(dst, data, t.opt.DataKey.Data, iv); err != nil {
+		if viaCalloc {
+			z.Free(dst)
+		}
 		return nil, y.Wrapf(err, "while decrypt")
 	}
 	return dst, nil
@@ -834,9 +860,10 @@ func NewFilename(id uint64, dir string) string {
 }
 
 // decompress decompresses the data stored in a block.
-func (t *Table) decompress(b *Block) error {
+func (t *Table) decompress(b *Block) error { return t.decompressInto(b, nil) }
+
+func (t *Table) decompressInto(b *Block, spare *[]byte) error {
 	var dst []byte
-	var err error
 
 	// Point to the original b.data
 	src := b.data
@@ -857,15 +884,24 @@ func (t *Table) decompress(b *Block) error {
 		return nil
 	case options.Snappy:
 		if sz, err := snappy.DecodedLen(b.data); err == nil {
-			dst = z.Calloc(sz, "Table.Decompress")
+			if spare != nil && sz > 0 && len(*spare) >= sz {
+				dst = (*spare)[:sz]
+				// Value views can be resliced within their capacity. Clear the
+				// surplus before exposing the shorter decoded block.
+				clear((*spare)[sz:])
+				*spare = nil
+			} else {
+				dst = z.Calloc(sz, "Table.Decompress")
+			}
 		} else {
 			dst = z.Calloc(len(b.data)*4, "Table.Decompress") // Take a guess.
 		}
-		b.data, err = snappy.Decode(dst, b.data)
+		decoded, err := snappy.Decode(dst, src)
 		if err != nil {
 			z.Free(dst)
 			return y.Wrap(err, "failed to decompress")
 		}
+		b.data = decoded
 	case options.ZSTD:
 		sz := int(float64(t.opt.BlockSize) * 1.2)
 		// Get frame content size from header.
@@ -874,11 +910,12 @@ func (t *Table) decompress(b *Block) error {
 			sz = int(hdr.FrameContentSize)
 		}
 		dst = z.Calloc(sz, "Table.Decompress")
-		b.data, err = y.ZSTDDecompress(dst, b.data)
+		decoded, err := y.ZSTDDecompress(dst, src)
 		if err != nil {
 			z.Free(dst)
 			return y.Wrap(err, "failed to decompress")
 		}
+		b.data = decoded
 	default:
 		return errors.New("Unsupported compression type")
 	}
