@@ -192,7 +192,13 @@ func (b *Builder) handleBlock() {
 			blockBuf = out
 		}
 		if b.shouldEncrypt() {
-			out, err := b.encrypt(blockBuf, encryptedDataBlock, item.ordinal)
+			var reusable []byte
+			if doCompress {
+				// Compression has finished reading this block. Only its allocated
+				// length belongs to it, even if the arena reports spare capacity.
+				reusable = item.data
+			}
+			out, err := b.encryptInto(blockBuf, reusable, encryptedDataBlock, item.ordinal)
 			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
 			blockBuf = out
 		}
@@ -519,6 +525,16 @@ func (b *Builder) Opts() *Options {
 // encrypt will encrypt the given data and appends IV to the end of the encrypted data.
 // This should be only called only after checking shouldEncrypt method.
 func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	return b.encryptInto(data, nil, kind, ordinal)
+}
+
+func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
+	output := func(size int) []byte {
+		if size <= len(reusable) {
+			return reusable[:size:size]
+		}
+		return b.alloc.Allocate(size)
+	}
 	if b.DataKey().EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(b.DataKey().Data) != chacha20poly1305.KeySize {
 			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
@@ -531,7 +547,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 		if err != nil {
 			return nil, err
 		}
-		dst := b.alloc.Allocate(len(data) + aead.Overhead() + len(nonce))
+		dst := output(len(data) + aead.Overhead() + len(nonce))
 		aad := encryptedRecordAAD(kind, ordinal)
 		sealed := aead.Seal(dst[:0], nonce[:], data, aad[:])
 		copy(dst[len(sealed):], nonce[:])
@@ -545,7 +561,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 		return data, y.Wrapf(err, "Error while generating IV in Builder.encrypt")
 	}
 	needSz := len(data) + len(iv)
-	dst := b.alloc.Allocate(needSz)
+	dst := output(needSz)
 
 	if err = y.XORBlock(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
 		return data, y.Wrapf(err, "Error while encrypting in Builder.encrypt")
