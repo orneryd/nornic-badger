@@ -33,8 +33,8 @@ const (
 	KB = 1024
 	MB = KB * 1024
 
-	// When a block is encrypted, it's length increases. We add 256 bytes of padding to
-	// handle cases when block size increases. This is an approximate number.
+	// Leave room for entry offsets and checksum when growing a block, and for
+	// the IV or nonce and authentication tag when encrypting a finished block.
 	padding = 256
 )
 
@@ -94,20 +94,20 @@ type Builder struct {
 func (b *Builder) allocate(need int) []byte {
 	bb := b.curBlock
 	if len(bb.data[bb.end:]) < need {
-		// A single large entry may exceed the target block size. Leave room
-		// for its offsets and checksum so finishing it does not copy it again.
-		const maxAlloc = 1 << 30
-		required := bb.end + need
-		sz := max(2*min(len(bb.data), maxAlloc/2), required)
-		if required <= maxAlloc-padding {
-			sz = max(sz, required+padding)
-		}
-		tmp := b.alloc.Allocate(sz)
+		tmp := b.alloc.Allocate(blockGrowthSize(len(bb.data), bb.end+need, b.alloc.MaxAlloc()))
 		copy(tmp, bb.data)
 		bb.data = tmp
 	}
 	bb.end += need
 	return bb.data[bb.end-need : bb.end]
+}
+
+func blockGrowthSize(current, required, limit int) int {
+	if required >= limit {
+		return required // The allocator rejects requests larger than its limit.
+	}
+	// Near the ceiling, reserve as much footer space as the allocator permits.
+	return max(2*min(current, limit/2), required+min(padding, limit-required))
 }
 
 // append appends to curBlock.data
@@ -191,13 +191,9 @@ func (b *Builder) handleBlock() {
 			blockBuf = out
 		}
 		if b.shouldEncrypt() {
-			var reusable []byte
-			if doCompress {
-				// Compression has finished reading this block. Only its allocated
-				// length belongs to it, even if the arena reports spare capacity.
-				reusable = item.data
-			}
-			out, err := b.encryptInto(blockBuf, reusable, encryptedDataBlock, item.ordinal)
+			// Compression has consumed the raw block, or blockBuf starts at
+			// item.data[0] and both ciphers can encrypt it in place.
+			out, err := b.encryptInto(blockBuf, item.data, encryptedDataBlock, item.ordinal)
 			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
 			blockBuf = out
 		}
@@ -527,6 +523,7 @@ func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32)
 	return b.encryptInto(data, nil, kind, ordinal)
 }
 
+// reusable is the block's owned length and must start at data[0] or be disjoint from data.
 func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
 	output := func(size int) []byte {
 		if size <= len(reusable) {
