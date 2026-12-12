@@ -248,6 +248,10 @@ func Open(opt Options) (*DB, error) {
 		}
 	}()
 
+	// Keep one idle arena for serial flushes. Each idle builder can retain
+	// hundreds of MiB, and continued traffic delays pool trimming.
+	// Concurrent compactions can still acquire independent arenas.
+	const idleTableBuilders = 1
 	db := &DB{
 		imm:              make([]*memTable, 0, opt.NumMemtables),
 		flushChan:        make(chan *memTable, opt.NumMemtables),
@@ -258,7 +262,7 @@ func Open(opt Options) (*DB, error) {
 		valueDirGuard:    valueDirLockGuard,
 		orc:              newOracle(opt),
 		pub:              newPublisher(),
-		allocPool:        z.NewAllocatorPool(8),
+		allocPool:        z.NewAllocatorPool(idleTableBuilders),
 		bannedNamespaces: &lockedKeys{keys: make(map[uint64]struct{})},
 		threshold:        initVlogThreshold(&opt),
 	}
