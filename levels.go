@@ -677,6 +677,11 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 	return false
 }
 
+type compactTableResult struct {
+	table *table.Table
+	err   error
+}
+
 // subcompact runs a single sub-compaction, iterating over the specified key-range only.
 //
 // We use splits to do a single compaction concurrently. If we have >= 3 tables
@@ -685,7 +690,7 @@ func (s *levelsController) checkOverlap(tables []*table.Table, lev int) bool {
 // concurrently, only iterating over the provided key range, generating tables.
 // This speeds up the compaction significantly.
 func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
-	inflightBuilders *y.Throttle, res chan<- *table.Table) {
+	inflightBuilders *y.Throttle, res chan<- compactTableResult) {
 
 	// Check overlap of the top level with the levels which are not being
 	// compacted in this compaction.
@@ -905,7 +910,7 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 		}
 		go func(builder *table.Builder, fileID uint64) {
 			var err error
-			defer inflightBuilders.Done(err)
+			defer inflightBuilders.Done(nil)
 			defer builder.Close()
 
 			var tbl *table.Table
@@ -916,11 +921,9 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 				tbl, err = table.CreateTable(fname, builder)
 			}
 
-			// If we couldn't build the table, return fast.
-			if err != nil {
-				return
-			}
-			res <- tbl
+			// A subsequent Throttle.Do can consume a worker error before Finish.
+			// Deliver both outcomes to the collector so no failure can be lost.
+			res <- compactTableResult{table: tbl, err: err}
 		}(builder, s.reserveFileID())
 	}
 	s.kv.vlog.updateDiscardStats(discardStats)
@@ -971,7 +974,7 @@ func (s *levelsController) compactBuildTables(
 		return append(iters, table.NewConcatIterator(valid, table.NOCACHE))
 	}
 
-	res := make(chan *table.Table, 3)
+	res := make(chan compactTableResult, 3)
 	inflightBuilders := y.NewThrottle(8 + len(cd.splits))
 	for _, kr := range cd.splits {
 		// Initiate Do here so we can register the goroutines for buildTables too.
@@ -988,12 +991,20 @@ func (s *levelsController) compactBuildTables(
 	}
 
 	var newTables []*table.Table
+	var buildErr error
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for t := range res {
-			newTables = append(newTables, t)
+		for result := range res {
+			if result.err != nil {
+				if buildErr == nil {
+					buildErr = result.err
+				}
+				continue
+			}
+			// Keep draining successful siblings for cleanup even after a failure.
+			newTables = append(newTables, result.table)
 		}
 	}()
 
@@ -1001,6 +1012,9 @@ func (s *levelsController) compactBuildTables(
 	err := inflightBuilders.Finish()
 	close(res)
 	wg.Wait() // Wait for all tables to be picked up.
+	if err == nil {
+		err = buildErr
+	}
 
 	if err == nil {
 		// Ensure created files' directory entries are visible.  We don't mind the extra latency
