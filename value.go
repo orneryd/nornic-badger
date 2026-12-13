@@ -595,26 +595,29 @@ func errFile(err error, path string, msg string) error {
 
 // init initializes the value log struct. This initialization needs to happen
 // before compactions start.
-func (vlog *valueLog) init(db *DB) {
+func (vlog *valueLog) init(db *DB) error {
 	vlog.opt = db.opt
 	vlog.db = db
 	// We don't need to open any vlog files or collect stats for GC if DB is opened
 	// in InMemory mode. InMemory mode doesn't create any files/directories on disk.
 	if vlog.opt.InMemory {
-		return
+		return nil
 	}
 	vlog.dirPath = vlog.opt.ValueDir
 
 	if vlog.opt.ReadOnly {
-		return
+		return nil
 	}
 
 	vlog.garbageCh = make(chan struct{}, 1) // Only allow one GC at a time.
 	lf, err := InitDiscardStats(vlog.opt)
-	y.Check(err)
+	if err != nil {
+		return err
+	}
 	vlog.discardStats = lf
 	// See TestPersistLFDiscardStats for purpose of statement below.
 	db.logToSyncChan(endVLogInitMsg)
+	return nil
 }
 
 func (vlog *valueLog) open(db *DB) error {
@@ -733,8 +736,9 @@ func (vlog *valueLog) sortedFids() []uint32 {
 
 type request struct {
 	// Input values
-	Entries []*Entry
-	ordered bool
+	Entries  []*Entry
+	ordered  bool
+	lsmBytes int64
 	// Output values and wait group stuff below
 	Ptrs []valuePointer
 	Wg   sync.WaitGroup
@@ -745,6 +749,7 @@ type request struct {
 func (req *request) reset() {
 	req.Entries = req.Entries[:0]
 	req.ordered = false
+	req.lsmBytes = 0
 	req.Ptrs = req.Ptrs[:0]
 	req.Wg = sync.WaitGroup{}
 	req.Err = nil
@@ -889,7 +894,7 @@ func (vlog *valueLog) write(reqs []*request) (err error) {
 
 		n := uint32(buf.Len())
 		vlog.syncPending = vlog.opt.SyncWrites
-		endOffset := vlog.writableLogOffset.Add(n)
+		endOffset := vlog.woffset() + n
 		// Increase the file size if we cannot accommodate this entry.
 		// [Aman] Should this be >= or just >? Doesn't make sense to extend the file if it big enough already.
 		if int(endOffset) >= len(curlf.Data) {
@@ -898,9 +903,13 @@ func (vlog *valueLog) write(reqs []*request) (err error) {
 			}
 		}
 
+		if err := curlf.reserveThrough(int64(endOffset)); err != nil {
+			return err
+		}
 		start := int(endOffset - n)
 		y.AssertTrue(copy(curlf.Data[start:], buf.Bytes()) == int(n))
 
+		vlog.writableLogOffset.Store(endOffset)
 		curlf.size.Store(endOffset)
 		return nil
 	}
