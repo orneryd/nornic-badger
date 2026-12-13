@@ -115,6 +115,12 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A crash can leave the preallocated memtable or value log ending in
+	// zero padding. A canonical zero header is five bytes. Its following
+	// zeros are not an authentication tag.
+	if h.klen == 0 && hlen == 5 && h == (header{}) && r.lf.entryEncryptionOverhead() != 0 {
+		return nil, r.checkLogPadding(reader, hlen)
+	}
 	if h.klen > uint32(1<<16) { // Key length must be below uint16.
 		return nil, errTruncate
 	}
@@ -165,6 +171,26 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	e.UserMeta = h.userMeta
 	e.ExpiresAt = h.expiresAt
 	return e, nil
+}
+
+// checkLogPadding accepts EOF only if the entire suffix is empty. Treating
+// a zeroed record header alone as EOF could discard later committed records.
+func (r *safeRead) checkLogPadding(reader io.Reader, hlen int) error {
+	if r.lf.MmapFile != nil {
+		// Don't fault the entire unused mapping into the process on recovery.
+		start := int64(r.recordOffset) + int64(hlen)
+		reader = io.NewSectionReader(r.lf.Fd, start, int64(len(r.lf.Data))-start)
+	}
+	var buf, zeros [32 << 10]byte
+	for {
+		n, err := reader.Read(buf[:])
+		if !bytes.Equal(buf[:n], zeros[:n]) {
+			return fmt.Errorf("invalid XChaCha20-Poly1305 log padding")
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (vlog *valueLog) rewrite(f *logFile) error {

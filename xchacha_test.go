@@ -10,7 +10,9 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -188,11 +190,78 @@ func TestXChaChaLogRecordAuthenticatesHeaderAndPayload(t *testing.T) {
 	corruptPayload[len(corruptPayload)-5] ^= 1 // ciphertext tag, before CRC
 	_, err = lf.decodeEntry(corruptPayload, 20)
 	require.Error(t, err)
+	_, err = (&safeRead{lf: lf, recordOffset: 20}).Entry(bytes.NewReader(corruptPayload))
+	require.ErrorContains(t, err, "authentication failed")
 
 	corruptHeader := bytes.Clone(encoded.Bytes())
 	corruptHeader[0] ^= 1
 	_, err = lf.decodeEntry(corruptHeader, 20)
 	require.Error(t, err)
+	_, err = (&safeRead{lf: lf, recordOffset: 20}).Entry(bytes.NewReader(corruptHeader))
+	require.ErrorContains(t, err, "authentication failed")
+
+	// A zeroed header on real ciphertext must not be mistaken for padding.
+	clear(corruptHeader[:5])
+	_, err = (&safeRead{lf: lf, recordOffset: 20}).Entry(bytes.NewReader(corruptHeader))
+	require.ErrorContains(t, err, "invalid XChaCha20-Poly1305 log padding")
+}
+
+func TestXChaChaReplayPadding(t *testing.T) {
+	read := safeRead{lf: outputTestLogFile(pb.EncryptionAlgo_xchacha20_poly1305)}
+	padding := make([]byte, 1<<17)
+	for _, size := range []int{5, 6, maxHeaderSize, 5 + chacha20poly1305.Overhead + 4, len(padding)} {
+		_, err := read.Entry(bytes.NewReader(padding[:size]))
+		require.ErrorIs(t, err, io.EOF)
+		if size > 5 {
+			padding[size-1] = 1
+			_, err = read.Entry(bytes.NewReader(padding[:size]))
+			require.ErrorContains(t, err, "invalid XChaCha20-Poly1305 log padding")
+			padding[size-1] = 0
+		}
+	}
+}
+
+func TestEncryptedLogReplayAfterKill(t *testing.T) {
+	const childDir = "BADGER_TEST_KILL_DIR"
+	inline := []byte("inline payload")
+	large := bytes.Repeat([]byte("value log payload"), 256)
+	opts := func(dir string, algo EncryptionAlgorithm) Options {
+		return xchachaTestOptions(dir, bytes.Repeat([]byte{0x23}, 32), algo).
+			WithSyncWrites(true).WithValueLogFileSize(1 << 20).WithMemTableSize(2 << 20)
+	}
+	if dir := os.Getenv(childDir); dir != "" {
+		algo := EncryptionXChaCha20Poly1305
+		if os.Getenv("BADGER_TEST_KILL_AES") == "true" {
+			algo = EncryptionAES
+		}
+		db, err := Open(opts(dir, algo))
+		require.NoError(t, err)
+		putCipherTestValue(t, db, "inline", inline)
+		putCipherTestValue(t, db, "large", large)
+		self, err := os.FindProcess(os.Getpid())
+		require.NoError(t, err)
+		fmt.Println("writes acknowledged")
+		require.NoError(t, self.Kill())
+		select {} // Wait for signal delivery even if Kill returned synchronously.
+	}
+	for _, algo := range []EncryptionAlgorithm{EncryptionAES, EncryptionXChaCha20Poly1305} {
+		name, err := algo.dataKeyAlgorithm()
+		require.NoError(t, err)
+		t.Run(name.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestEncryptedLogReplayAfterKill$")
+			cmd.Env = append(os.Environ(), childDir+"="+dir, fmt.Sprintf("BADGER_TEST_KILL_AES=%t", algo == EncryptionAES))
+			output, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			require.Contains(t, string(output), "writes acknowledged")
+			db, err := Open(opts(dir, algo))
+			require.NoError(t, err)
+			defer db.Close()
+			requireCipherTestValue(t, db, "inline", inline)
+			requireCipherTestValue(t, db, "large", large)
+		})
+	}
 }
 
 func TestXChaChaLogReplayRejectsOversizedHeaderBeforeAllocating(t *testing.T) {
