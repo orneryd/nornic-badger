@@ -22,6 +22,7 @@ func TestCloseKeepsWALOnFlushFailure(t *testing.T) {
 	opts := DefaultOptions(dir).WithLogger(nil).WithCompactL0OnClose(false)
 	db, err := Open(opts)
 	require.NoError(t, err)
+	require.NoError(t, db.FlushError())
 	key := []byte("persist")
 	value := []byte("value")
 	require.NoError(t, db.Update(func(tx *Txn) error { return tx.Set(key, value) }))
@@ -35,6 +36,7 @@ func TestCloseKeepsWALOnFlushFailure(t *testing.T) {
 	select {
 	case err := <-closed:
 		require.ErrorContains(t, err, ".sst")
+		require.ErrorContains(t, db.FlushError(), ".sst")
 	case <-time.After(15 * time.Second):
 		t.Fatal("persistent table creation error prevented Close")
 	}

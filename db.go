@@ -101,7 +101,7 @@ type DB struct {
 	// entered atomically. This replaces the 10ms busy-sleep that previously
 	// polled flushChan from writeRequests.
 	flushCond *sync.Cond
-	flushErr  error // protected by lock until the flusher has stopped
+	flushErr  atomic.Pointer[error] // updated under lock, sampled before external WAL admission
 
 	// Initialized via openMemTables.
 	nextMemFid int
@@ -634,7 +634,7 @@ func (db *DB) close() (err error) {
 					y.AssertTrue(db.mt != nil)
 					// A failed flusher may never make room in a full queue.
 					// Leave the active WAL for replay in that case.
-					if db.flushErr != nil {
+					if db.FlushError() != nil {
 						return true
 					}
 					select {
@@ -660,8 +660,8 @@ func (db *DB) close() (err error) {
 	}
 	db.stopMemoryFlush()
 	db.stopCompactions()
-	if !db.opt.ReadOnly && (db.flushErr != nil || len(db.imm) > 0 || db.mt != nil) {
-		err = db.flushErr
+	if !db.opt.ReadOnly && (db.FlushError() != nil || len(db.imm) > 0 || db.mt != nil) {
+		err = db.FlushError()
 		if err == nil {
 			err = errors.New("memtable not flushed on close; WAL retained for replay")
 		}
@@ -1114,6 +1114,16 @@ func (db *DB) batchSetAsync(entries []*Entry, f func(error)) error {
 
 var errNoRoom = errors.New("No room for write")
 
+// FlushError reports the outstanding memtable flush failure, if any.
+// An external journal can check it before accepting new writes. This
+// observation does not reserve capacity or guarantee the next write.
+func (db *DB) FlushError() error {
+	if failure := db.flushErr.Load(); failure != nil {
+		return *failure
+	}
+	return nil
+}
+
 // ensureRoomForWrite is always called serially. It blocks (without busy-polling)
 // until the current memtable can be flushed, i.e. until flushChan has room.
 func (db *DB) ensureRoomForWrite() error {
@@ -1121,8 +1131,8 @@ func (db *DB) ensureRoomForWrite() error {
 	defer db.lock.Unlock()
 
 	y.AssertTrue(db.mt != nil) // A nil mt indicates that DB is being closed.
-	if db.flushErr != nil {
-		return db.flushErr
+	if err := db.FlushError(); err != nil {
+		return err
 	}
 	if !db.mt.isFull() {
 		return nil
@@ -1133,8 +1143,8 @@ func (db *DB) ensureRoomForWrite() error {
 	}
 
 	for {
-		if db.flushErr != nil {
-			return db.flushErr
+		if err := db.FlushError(); err != nil {
+			return err
 		}
 		// Only this writer enqueues while the DB is open. Allocate its
 		// replacement first so a failed create cannot leave db.mt nil.
@@ -1253,7 +1263,7 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 					continue
 				}
 				db.lock.Lock()
-				db.flushErr = err
+				db.flushErr.Store(&err)
 				db.flushCond.Broadcast()
 				db.lock.Unlock()
 				db.opt.Errorf("error flushing memtable to disk: %v", err)
@@ -1272,7 +1282,7 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 			// which would arrive here would match db.imm[0], because we acquire a
 			// lock over DB when pushing to flushChan.
 			// TODO: This logic is dirty AF. Any change and this could easily break.
-			db.flushErr = nil
+			db.flushErr.Store(nil)
 			y.AssertTrue(mt == db.imm[0])
 			db.imm = db.imm[1:]
 			mt.DecrRef() // Return memory.
@@ -1862,7 +1872,7 @@ func (db *DB) prepareToDrop() (func(), error) {
 				db.opt.Errorf("writeRequests: %v", err)
 			}
 			db.stopMemoryFlush()
-			if err := db.flushErr; err != nil {
+			if err := db.FlushError(); err != nil {
 				db.startMemoryFlush()
 				db.unblockWrite()
 				return func() {}, err
