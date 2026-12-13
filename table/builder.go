@@ -375,10 +375,14 @@ func (b *Builder) addInternal(key []byte, value y.ValueStruct, valueLen uint32, 
 			b.staleDataSize += len(key) + 4 /* len */ + 4 /* offset */
 		}
 		b.finishBlock()
-		// Create a new block and start writing.
-		b.curBlock = &bblock{
-			data: b.alloc.Allocate(b.opts.BlockSize + padding),
+		// The first key has no shared prefix. Reserve its entire entry
+		// before writing the header, as the arena cannot free a short block.
+		required := int(headerSize) + len(key) + int(value.EncodedSize())
+		size := b.opts.BlockSize + padding
+		if required > size {
+			size = blockGrowthSize(0, required, b.alloc.MaxAlloc())
 		}
+		b.curBlock = &bblock{data: b.alloc.Allocate(size)}
 	}
 	b.addHelper(key, value, valueLen)
 }
