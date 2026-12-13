@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -100,6 +101,7 @@ type DB struct {
 	// entered atomically. This replaces the 10ms busy-sleep that previously
 	// polled flushChan from writeRequests.
 	flushCond *sync.Cond
+	flushErr  atomic.Pointer[error] // updated under lock, sampled before external WAL admission
 
 	// Initialized via openMemTables.
 	nextMemFid int
@@ -254,7 +256,6 @@ func Open(opt Options) (*DB, error) {
 	const idleTableBuilders = 1
 	db := &DB{
 		imm:              make([]*memTable, 0, opt.NumMemtables),
-		flushChan:        make(chan *memTable, opt.NumMemtables),
 		writeCh:          make(chan *request, kvWriteChCapacity),
 		opt:              opt,
 		manifest:         manifestFile,
@@ -362,20 +363,15 @@ func Open(opt Options) (*DB, error) {
 	}
 
 	// Initialize vlog struct.
-	db.vlog.init(db)
+	if err = db.vlog.init(db); err != nil {
+		return nil, err
+	}
 
 	if !opt.ReadOnly {
 		db.closers.compactors = z.NewCloser(1)
 		db.lc.startCompact(db.closers.compactors)
 
-		db.closers.memtable = z.NewCloser(1)
-		go func() {
-			db.flushMemtable(db.closers.memtable) // Need levels controller to be up.
-		}()
-		// Flush them to disk asap.
-		for _, mt := range db.imm {
-			db.flushChan <- mt
-		}
+		db.startMemoryFlush()
 	}
 	// We do increment nextTxnTs below. So, no need to do it here.
 	db.orc.nextTxnTs = db.MaxVersion()
@@ -519,8 +515,30 @@ func (db *DB) cleanup() {
 
 	db.orc.Stop()
 
+	_ = db.closeUnflushed()
 	// Do not use vlog.Close() here. vlog.Close truncates the files. We don't
 	// want to truncate files unless the user has specified the truncate flag.
+}
+
+// closeUnflushed releases resources while keeping the only durable copy
+// of any unflushed writes. Call only after stopping writers and the flusher.
+func (db *DB) closeUnflushed() error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	if db.mt != nil {
+		db.imm = append(db.imm, db.mt)
+		db.mt = nil
+	}
+	var err error
+	for _, mt := range db.imm {
+		if mt.wal != nil {
+			mt.sl.OnClose = nil // normal final release deletes the WAL
+			err = errors.Join(err, mt.wal.Close(-1))
+		}
+		mt.DecrRef()
+	}
+	db.imm = nil
+	return err
 }
 
 // BlockCacheMetrics returns the metrics for the underlying block cache.
@@ -602,14 +620,23 @@ func (db *DB) close() (err error) {
 	if db.mt != nil {
 		if db.mt.sl.Empty() {
 			// Remove the memtable if empty.
+			db.lock.Lock()
 			db.mt.DecrRef()
+			db.mt = nil
+			db.lock.Unlock()
 		} else {
 			db.opt.Debugf("Flushing memtable")
+			db.lc.levels[0].signalL0Drained()
 			for {
 				pushedMemTable := func() bool {
 					db.lock.Lock()
 					defer db.lock.Unlock()
 					y.AssertTrue(db.mt != nil)
+					// A failed flusher may never make room in a full queue.
+					// Leave the active WAL for replay in that case.
+					if db.FlushError() != nil {
+						return true
+					}
 					select {
 					case db.flushChan <- db.mt:
 						db.imm = append(db.imm, db.mt) // Flusher will attempt to remove this from s.imm.
@@ -633,10 +660,17 @@ func (db *DB) close() (err error) {
 	}
 	db.stopMemoryFlush()
 	db.stopCompactions()
+	if !db.opt.ReadOnly && (db.FlushError() != nil || len(db.imm) > 0 || db.mt != nil) {
+		err = db.FlushError()
+		if err == nil {
+			err = errors.New("memtable not flushed on close; WAL retained for replay")
+		}
+		err = errors.Join(err, db.closeUnflushed())
+	}
 
 	// Force Compact L0
 	// We don't need to care about cstatus since no parallel compaction is running.
-	if db.opt.CompactL0OnClose {
+	if db.opt.CompactL0OnClose && err == nil {
 		err := db.lc.doCompact(173, compactionPriority{level: 0, score: 1.73})
 		switch err {
 		case errFillTables:
@@ -651,7 +685,7 @@ func (db *DB) close() (err error) {
 
 	// Now close the value log.
 	if vlogErr := db.vlog.Close(); vlogErr != nil {
-		err = y.Wrap(vlogErr, "DB.Close")
+		err = errors.Join(err, y.Wrap(vlogErr, "DB.Close"))
 	}
 
 	db.opt.Infof(db.LevelsToString())
@@ -840,6 +874,15 @@ func (db *DB) writeToLSM(b *request) error {
 		return fmt.Errorf("Ptrs and Entries don't match: %+v", b)
 	}
 
+	// Admit every entry, including the transaction marker and trailing zero
+	// header, before publishing any part of this request to the skiplist.
+	if wal := db.mt.wal; runtime.GOOS == "linux" && wal != nil {
+		overhead := maxHeaderSize + 4 + wal.entryEncryptionOverhead()
+		end := int64(wal.writeAt) + b.lsmBytes + int64(len(b.Entries))*int64(overhead) + maxHeaderSize
+		if err := wal.reserveThrough(end); err != nil {
+			return err
+		}
+	}
 	var hint skl.InsertionHint
 	var cursor *skl.InsertionHint
 	if b.ordered {
@@ -883,8 +926,8 @@ func (db *DB) writeRequests(reqs []*request) error {
 		return nil
 	}
 
-	done := func(err error) {
-		for _, r := range reqs {
+	done := func(batch []*request, err error) {
+		for _, r := range batch {
 			r.Err = err
 			r.Wg.Done()
 		}
@@ -892,13 +935,27 @@ func (db *DB) writeRequests(reqs []*request) error {
 	db.opt.Debugf("writeRequests called. Writing to value log")
 	err := db.vlog.write(reqs)
 	if err != nil {
-		done(err)
+		done(reqs, err)
 		return err
 	}
 
+	// A later request can run out of space after earlier transactions
+	// have been written. Sync and acknowledge exactly that prefix.
+	fail := func(n int, cause error) error {
+		if n > 0 {
+			syncErr := db.mt.syncPendingWAL()
+			if syncErr == nil {
+				db.pub.sendUpdates(reqs[:n])
+			}
+			done(reqs[:n], syncErr)
+			cause = errors.Join(cause, syncErr)
+		}
+		done(reqs[n:], cause)
+		return fmt.Errorf("writeRequests: %w", cause)
+	}
 	db.opt.Debugf("Writing to memtable")
 	var count int
-	for _, b := range reqs {
+	for i, b := range reqs {
 		if len(b.Entries) == 0 {
 			continue
 		}
@@ -909,24 +966,22 @@ func (db *DB) writeRequests(reqs []*request) error {
 		// case we surface the error instead of writing to a memtable being torn
 		// down.
 		if err := db.ensureRoomForWrite(); err != nil {
-			done(err)
-			return y.Wrap(err, "writeRequests")
+			return fail(i, err)
 		}
 		db.mt.walSyncPending = db.opt.SyncWrites
 		if err := db.writeToLSM(b); err != nil {
-			done(err)
-			return y.Wrap(err, "writeRequests")
+			return fail(i, err)
 		}
 	}
 	if err := db.mt.syncPendingWAL(); err != nil {
-		done(err)
+		done(reqs, err)
 		return y.Wrap(err, "writeRequests")
 	}
 
 	db.opt.Debugf("Sending updates to subscribers")
 	db.pub.sendUpdates(reqs)
 
-	done(nil)
+	done(reqs, nil)
 	db.opt.Debugf("%d entries written", count)
 	return nil
 }
@@ -951,6 +1006,7 @@ func (db *DB) sendToWriteCh(entries []*Entry, ordered bool) (*request, error) {
 	req.reset()
 	req.Entries = entries
 	req.ordered = ordered
+	req.lsmBytes = size
 	req.Wg.Add(1)
 	req.IncrRef()     // for db write
 	db.writeCh <- req // Handled in doWrites.
@@ -1058,14 +1114,26 @@ func (db *DB) batchSetAsync(entries []*Entry, f func(error)) error {
 
 var errNoRoom = errors.New("No room for write")
 
+// FlushError reports the outstanding memtable flush failure, if any.
+// An external journal can check it before accepting new writes. This
+// observation does not reserve capacity or guarantee the next write.
+func (db *DB) FlushError() error {
+	if failure := db.flushErr.Load(); failure != nil {
+		return *failure
+	}
+	return nil
+}
+
 // ensureRoomForWrite is always called serially. It blocks (without busy-polling)
 // until the current memtable can be flushed, i.e. until flushChan has room.
 func (db *DB) ensureRoomForWrite() error {
-	var err error
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
 	y.AssertTrue(db.mt != nil) // A nil mt indicates that DB is being closed.
+	if err := db.FlushError(); err != nil {
+		return err
+	}
 	if !db.mt.isFull() {
 		return nil
 	}
@@ -1075,19 +1143,25 @@ func (db *DB) ensureRoomForWrite() error {
 	}
 
 	for {
-		select {
-		case db.flushChan <- db.mt:
+		if err := db.FlushError(); err != nil {
+			return err
+		}
+		// Only this writer enqueues while the DB is open. Allocate its
+		// replacement first so a failed create cannot leave db.mt nil.
+		if len(db.flushChan) < cap(db.flushChan) {
+			next, err := db.newMemTable()
+			if err != nil {
+				return fmt.Errorf("cannot create new mem table: %w", err)
+			}
+			db.flushChan <- db.mt
 			db.opt.Debugf("Flushing memtable, mt.size=%d size of flushChan: %d\n",
 				db.mt.sl.MemSize(), len(db.flushChan))
 			// We manage to push this task. Let's modify imm.
 			db.imm = append(db.imm, db.mt)
-			db.mt, err = db.newMemTable()
-			if err != nil {
-				return y.Wrapf(err, "cannot create new mem table")
-			}
+			db.mt = next
 			// New memtable is empty. We certainly have room.
 			return nil
-		default:
+		} else {
 			// flushChan is full. Rather than busy-sleep, wait to be signalled when
 			// the flush goroutine drains a memtable from imm (which frees a slot in
 			// flushChan). flushCond.Wait atomically releases db.lock (allowing the
@@ -1161,7 +1235,7 @@ func (db *DB) handleMemTableFlush(mt *memTable, dropPrefixes [][]byte) error {
 		tbl, err = table.CreateTable(table.NewFilename(fileID, db.opt.Dir), builder)
 	}
 	if err != nil {
-		return y.Wrap(err, "error while creating table")
+		return fmt.Errorf("error while creating table: %w", err)
 	}
 	// We own a ref on tbl.
 	err = db.lc.addLevel0Table(tbl) // This will incrRef
@@ -1169,8 +1243,8 @@ func (db *DB) handleMemTableFlush(mt *memTable, dropPrefixes [][]byte) error {
 	return err
 }
 
-// flushMemtable must keep running until we send it an empty memtable. If there
-// are errors during handling the memtable flush, we'll retry indefinitely.
+// flushMemtable retries failed writes in order while open. A stopped
+// flusher leaves unflushed tables in imm, including the failed one.
 func (db *DB) flushMemtable(lc *z.Closer) {
 	defer lc.Done()
 
@@ -1179,12 +1253,26 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 			continue
 		}
 
-		for {
+		for collisions := 0; ; {
 			if err := db.handleMemTableFlush(mt, nil); err != nil {
-				// Encountered error. Retry indefinitely.
-				db.opt.Errorf("error flushing memtable to disk: %v, retrying", err)
-				time.Sleep(time.Second)
-				continue
+				// Replayed memory tables can already occupy the next SST
+				// numbers. Preserve the fresh-ID retry for one queue's worth
+				// of collisions, even on close, but never spin indefinitely.
+				if errors.Is(err, os.ErrExist) && collisions < db.opt.NumMemtables {
+					collisions++
+					continue
+				}
+				db.lock.Lock()
+				db.flushErr.Store(&err)
+				db.flushCond.Broadcast()
+				db.lock.Unlock()
+				db.opt.Errorf("error flushing memtable to disk: %v", err)
+				select {
+				case <-lc.HasBeenClosed():
+					return
+				case <-time.After(time.Second):
+					continue
+				}
 			}
 
 			// Update s.imm. Need a lock.
@@ -1194,6 +1282,7 @@ func (db *DB) flushMemtable(lc *z.Closer) {
 			// which would arrive here would match db.imm[0], because we acquire a
 			// lock over DB when pushing to flushChan.
 			// TODO: This logic is dirty AF. Any change and this could easily break.
+			db.flushErr.Store(nil)
 			y.AssertTrue(mt == db.imm[0])
 			db.imm = db.imm[1:]
 			mt.DecrRef() // Return memory.
@@ -1652,9 +1741,14 @@ func (db *DB) startCompactions() {
 }
 
 func (db *DB) startMemoryFlush() {
-	// Start memory fluhser.
-	if db.closers.memtable != nil {
-		db.flushChan = make(chan *memTable, db.opt.NumMemtables)
+	// Enqueue retained WALs before starting the consumer. Recovery may
+	// have more tables than the normal queue holds, and the first flush
+	// can be stalled by a full disk.
+	if !db.opt.ReadOnly {
+		db.flushChan = make(chan *memTable, max(1, db.opt.NumMemtables, len(db.imm)))
+		for _, mt := range db.imm {
+			db.flushChan <- mt
+		}
 		db.closers.memtable = z.NewCloser(1)
 		go func() {
 			db.flushMemtable(db.closers.memtable)
@@ -1778,6 +1872,11 @@ func (db *DB) prepareToDrop() (func(), error) {
 				db.opt.Errorf("writeRequests: %v", err)
 			}
 			db.stopMemoryFlush()
+			if err := db.FlushError(); err != nil {
+				db.startMemoryFlush()
+				db.unblockWrite()
+				return func() {}, err
+			}
 			return func() {
 				db.opt.Infof("Resuming writes")
 				db.startMemoryFlush()

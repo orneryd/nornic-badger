@@ -11,11 +11,13 @@ import (
 	"crypto/aes"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,14 +101,13 @@ const memFileExt string = ".mem"
 
 func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 	filepath := db.mtFilePath(fid)
-	s := skl.NewSkiplist(arenaSize(db.opt))
 	mt := &memTable{
-		sl:  s,
 		opt: db.opt,
 		buf: &bytes.Buffer{},
 	}
 	// We don't need to create the wal for the skiplist in in-memory mode so return the mt.
 	if db.opt.InMemory {
+		mt.sl = skl.NewSkiplist(arenaSize(db.opt))
 		return mt, z.NewFile
 	}
 
@@ -124,7 +125,9 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 
 	// Have a callback set to delete WAL when skiplist reference count goes down to zero. That is,
 	// when it gets flushed to L0.
-	s.OnClose = func() {
+	// Do not allocate the arena when a new WAL could not be admitted.
+	mt.sl = skl.NewSkiplist(arenaSize(db.opt))
+	mt.sl.OnClose = func() {
 		if err := mt.wal.Delete(); err != nil {
 			db.opt.Errorf("while deleting file: %s, err: %v", filepath, err)
 		}
@@ -279,6 +282,7 @@ type logFile struct {
 	baseIV   []byte
 	registry *KeyRegistry
 	writeAt  uint32
+	reserved int64 // end of the physically backed prefix, owned by the log writer
 	opt      Options
 }
 
@@ -289,8 +293,12 @@ func (lf *logFile) Truncate(end int64) error {
 		return nil
 	}
 	y.AssertTrue(!lf.opt.ReadOnly)
+	if err := lf.MmapFile.Truncate(end); err != nil {
+		return err
+	}
+	lf.reserved = min(lf.reserved, end)
 	lf.size.Store(uint32(end))
-	return lf.MmapFile.Truncate(end)
+	return nil
 }
 
 // encodeEntry will encode entry to the buf
@@ -344,6 +352,9 @@ func (lf *logFile) writeEntry(buf *bytes.Buffer, e *Entry, opt Options) error {
 	buf.Reset()
 	plen, err := lf.encodeEntry(buf, e, lf.writeAt)
 	if err != nil {
+		return err
+	}
+	if err := lf.reserveThrough(int64(lf.writeAt) + int64(plen) + maxHeaderSize); err != nil {
 		return err
 	}
 	y.AssertTrue(plen == copy(lf.Data[lf.writeAt:], buf.Bytes()))
@@ -653,6 +664,25 @@ loop:
 	return validEndOffset, nil
 }
 
+// reserveThrough bounds physical log growth independently of the sparse
+// mapping size. The first page holds the header. Later reservations are
+// amortized across requests, with no syscall on a hit.
+func (lf *logFile) reserveThrough(end int64) error {
+	if runtime.GOOS != "linux" || end <= lf.reserved {
+		return nil
+	}
+	const window = 1 << 20
+	size := min((end+window-1)&^(window-1), int64(len(lf.Data)))
+	if lf.reserved == 0 {
+		size = min(size, max(end, 4096))
+	}
+	if err := y.ReserveMappedSpace(lf.Fd, lf.reserved, size); err != nil {
+		return err
+	}
+	lf.reserved = size
+	return nil
+}
+
 // Zero out the next entry to deal with any crashes.
 func (lf *logFile) zeroNextEntry() {
 	z.ZeroOut(lf.Data, int(lf.writeAt), int(lf.writeAt+maxHeaderSize))
@@ -664,8 +694,7 @@ func (lf *logFile) open(path string, flags int, fsize int64) error {
 
 	if ferr == z.NewFile {
 		if err := lf.bootstrap(); err != nil {
-			os.Remove(path)
-			return err
+			return errors.Join(err, lf.Delete())
 		}
 		lf.size.Store(vlogHeaderSize)
 
@@ -730,6 +759,9 @@ func (lf *logFile) bootstrap() error {
 	lf.baseIV = buf[8:]
 	y.AssertTrue(len(lf.baseIV) == 12)
 
+	if err := lf.reserveThrough(vlogHeaderSize + maxHeaderSize); err != nil {
+		return err
+	}
 	// Copy over to the logFile.
 	y.AssertTrue(vlogHeaderSize == copy(lf.Data[0:], buf))
 

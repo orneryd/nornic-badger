@@ -115,6 +115,12 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A crash can leave the preallocated memtable or value log ending in
+	// zero padding. A canonical zero header is five bytes. Its following
+	// zeros are not an authentication tag.
+	if h.klen == 0 && hlen == 5 && h == (header{}) && r.lf.entryEncryptionOverhead() != 0 {
+		return nil, r.checkLogPadding(reader, hlen)
+	}
 	if h.klen > uint32(1<<16) { // Key length must be below uint16.
 		return nil, errTruncate
 	}
@@ -165,6 +171,26 @@ func (r *safeRead) Entry(reader io.Reader) (*Entry, error) {
 	e.UserMeta = h.userMeta
 	e.ExpiresAt = h.expiresAt
 	return e, nil
+}
+
+// checkLogPadding accepts EOF only if the entire suffix is empty. Treating
+// a zeroed record header alone as EOF could discard later committed records.
+func (r *safeRead) checkLogPadding(reader io.Reader, hlen int) error {
+	if r.lf.MmapFile != nil {
+		// Don't fault the entire unused mapping into the process on recovery.
+		start := int64(r.recordOffset) + int64(hlen)
+		reader = io.NewSectionReader(r.lf.Fd, start, int64(len(r.lf.Data))-start)
+	}
+	var buf, zeros [32 << 10]byte
+	for {
+		n, err := reader.Read(buf[:])
+		if !bytes.Equal(buf[:n], zeros[:n]) {
+			return fmt.Errorf("invalid XChaCha20-Poly1305 log padding")
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (vlog *valueLog) rewrite(f *logFile) error {
@@ -569,26 +595,29 @@ func errFile(err error, path string, msg string) error {
 
 // init initializes the value log struct. This initialization needs to happen
 // before compactions start.
-func (vlog *valueLog) init(db *DB) {
+func (vlog *valueLog) init(db *DB) error {
 	vlog.opt = db.opt
 	vlog.db = db
 	// We don't need to open any vlog files or collect stats for GC if DB is opened
 	// in InMemory mode. InMemory mode doesn't create any files/directories on disk.
 	if vlog.opt.InMemory {
-		return
+		return nil
 	}
 	vlog.dirPath = vlog.opt.ValueDir
 
 	if vlog.opt.ReadOnly {
-		return
+		return nil
 	}
 
 	vlog.garbageCh = make(chan struct{}, 1) // Only allow one GC at a time.
 	lf, err := InitDiscardStats(vlog.opt)
-	y.Check(err)
+	if err != nil {
+		return err
+	}
 	vlog.discardStats = lf
 	// See TestPersistLFDiscardStats for purpose of statement below.
 	db.logToSyncChan(endVLogInitMsg)
+	return nil
 }
 
 func (vlog *valueLog) open(db *DB) error {
@@ -707,8 +736,9 @@ func (vlog *valueLog) sortedFids() []uint32 {
 
 type request struct {
 	// Input values
-	Entries []*Entry
-	ordered bool
+	Entries  []*Entry
+	ordered  bool
+	lsmBytes int64
 	// Output values and wait group stuff below
 	Ptrs []valuePointer
 	Wg   sync.WaitGroup
@@ -719,6 +749,7 @@ type request struct {
 func (req *request) reset() {
 	req.Entries = req.Entries[:0]
 	req.ordered = false
+	req.lsmBytes = 0
 	req.Ptrs = req.Ptrs[:0]
 	req.Wg = sync.WaitGroup{}
 	req.Err = nil
@@ -863,7 +894,7 @@ func (vlog *valueLog) write(reqs []*request) (err error) {
 
 		n := uint32(buf.Len())
 		vlog.syncPending = vlog.opt.SyncWrites
-		endOffset := vlog.writableLogOffset.Add(n)
+		endOffset := vlog.woffset() + n
 		// Increase the file size if we cannot accommodate this entry.
 		// [Aman] Should this be >= or just >? Doesn't make sense to extend the file if it big enough already.
 		if int(endOffset) >= len(curlf.Data) {
@@ -872,9 +903,13 @@ func (vlog *valueLog) write(reqs []*request) (err error) {
 			}
 		}
 
+		if err := curlf.reserveThrough(int64(endOffset)); err != nil {
+			return err
+		}
 		start := int(endOffset - n)
 		y.AssertTrue(copy(curlf.Data[start:], buf.Bytes()) == int(n))
 
+		vlog.writableLogOffset.Store(endOffset)
 		curlf.size.Store(endOffset)
 		return nil
 	}
