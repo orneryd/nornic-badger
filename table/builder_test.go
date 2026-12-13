@@ -336,3 +336,27 @@ func TestBlockKeepsStorageThroughFooter(t *testing.T) {
 		})
 	}
 }
+
+func TestRolloverFirstValueCapacity(t *testing.T) {
+	opts := getTestTableOptions()
+	opts.TableSize = 2 << 20 // Keep both blocks on one arena page for exact accounting.
+	opts.Compression = options.None
+	key := y.KeyWithTs([]byte("next"), 1)
+	initial := opts.BlockSize + padding
+	overhead := int(headerSize) + len(key) + int(new(y.ValueStruct).EncodedSize())
+	for _, n := range []int{128, initial - overhead, initial - overhead + 1, initial, 64 << 10} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			b := NewTableBuilder(opts)
+			defer b.Close()
+			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: make([]byte, opts.BlockSize)}, 0)
+			start := b.alloc.Size()
+			v := y.ValueStruct{Value: bytes.Repeat([]byte("z"), n)}
+			b.AddStaleKey(key, v, 0)
+			require.Len(t, b.blockList, 1)
+			require.Equal(t, []uint32{0}, b.curBlock.entryOffsets)
+			require.Equal(t, n+overhead, b.curBlock.end)
+			require.Equal(t, len(b.curBlock.data), b.alloc.Size()-start, "rollover discarded arena space")
+			require.LessOrEqual(t, len(b.curBlock.data), max(initial, n+overhead+padding))
+		})
+	}
+}
