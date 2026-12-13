@@ -261,15 +261,18 @@ func CreateTable(fname string, builder *Builder) (*Table, error) {
 	if err == z.NewFile {
 		// Expected.
 	} else if err != nil {
-		return nil, y.Wrapf(err, "while creating table: %s", fname)
+		return nil, fmt.Errorf("while creating table: %s: %w", fname, err)
 	} else {
 		return nil, fmt.Errorf("file already exists: %s", fname)
 	}
 
+	if err := y.ReserveMappedSpace(mf.Fd, 0, int64(bd.Size)); err != nil {
+		return nil, errors.Join(err, mf.Delete())
+	}
 	written := bd.Copy(mf.Data)
 	y.AssertTrue(written == len(mf.Data))
 	if err := z.Msync(mf.Data); err != nil {
-		return nil, y.Wrapf(err, "while calling msync on %s", fname)
+		return nil, errors.Join(fmt.Errorf("while calling msync on %s: %w", fname, err), mf.Delete())
 	}
 	return OpenTable(mf, *builder.opts)
 }

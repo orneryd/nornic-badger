@@ -24,6 +24,7 @@ type discardStats struct {
 	*z.MmapFile
 	opt           Options
 	nextEmptySlot int
+	reserved      int64
 }
 
 const discardFname string = "DISCARD"
@@ -37,11 +38,8 @@ func InitDiscardStats(opt Options) (*discardStats, error) {
 		MmapFile: mf,
 		opt:      opt,
 	}
-	if err == z.NewFile {
-		// We don't need to zero out the entire 1MB.
-		lf.zeroOut()
-
-	} else if err != nil {
+	// A new file is already zero filled. Back its pages on first append.
+	if err != z.NewFile && err != nil {
 		return nil, y.Wrapf(err, "while opening file: %s\n", discardFname)
 	}
 
@@ -120,14 +118,25 @@ func (lf *discardStats) Update(fidu uint32, discard int64) int64 {
 
 	// Could not find the fid. Add the entry.
 	idx = lf.nextEmptySlot
+	// Reserve both the record and the following sentinel before changing
+	// either one. Discard statistics are GC hints, never transaction data.
+	if idx+1 >= lf.maxSlot() {
+		if err := lf.Truncate(2 * int64(len(lf.Data))); err != nil {
+			lf.opt.Errorf("growing discard statistics: %v", err)
+			return 0
+		}
+	}
+	if end := int64(idx+2) * 16; end > lf.reserved {
+		size := min((end+4095)&^4095, int64(len(lf.Data)))
+		if err := y.ReserveMappedSpace(lf.Fd, max(lf.reserved, int64(idx)*16), size); err != nil {
+			lf.opt.Errorf("reserving discard statistics: %v", err)
+			return 0
+		}
+		lf.reserved = size
+	}
 	lf.set(idx*16, fid)
 	lf.set(idx*16+8, uint64(discard))
-
-	// Move to next slot.
 	lf.nextEmptySlot++
-	for lf.nextEmptySlot >= lf.maxSlot() {
-		y.Check(lf.Truncate(2 * int64(len(lf.Data))))
-	}
 	lf.zeroOut()
 
 	sort.Sort(lf)
