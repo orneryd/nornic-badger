@@ -311,6 +311,7 @@ func OpenTable(mf *z.MmapFile, opts Options) (*Table, error) {
 	t.ref.Store(1)
 
 	if err := t.initBiggestAndSmallest(); err != nil {
+		mf.Close(-1)
 		return nil, y.Wrapf(err, "failed to initialize table")
 	}
 
@@ -434,13 +435,16 @@ func (t *Table) readNoFail(off, sz int) []byte {
 // first block offset
 func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	readPos := t.tableSize
+	if readPos < 8 {
+		return nil, errors.New("truncated table footer")
+	}
 
 	// Read checksum len from the last 4 bytes.
 	readPos -= 4
 	buf := t.readNoFail(readPos, 4)
 	checksumLen := int(y.BytesToU32(buf))
-	if checksumLen < 0 {
-		return nil, errors.New("checksum length less than zero. Data corrupted")
+	if checksumLen <= 0 || checksumLen > readPos-4 {
+		return nil, errors.New("invalid table checksum length")
 	}
 
 	// Read checksum.
@@ -455,6 +459,9 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	readPos -= 4
 	buf = t.readNoFail(readPos, 4)
 	t.indexLen = int(y.BytesToU32(buf))
+	if t.indexLen <= 0 || t.indexLen > readPos {
+		return nil, errors.New("invalid table index length")
+	}
 
 	// Read index.
 	readPos -= t.indexLen
@@ -599,12 +606,15 @@ func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Bloc
 	}
 
 	// Read meta data related to block.
+	if len(blk.data) < 8 {
+		return nil, errors.New("truncated block footer")
+	}
 	readPos := len(blk.data) - 4 // First read checksum length.
 	blk.chkLen = int(y.BytesToU32(blk.data[readPos : readPos+4]))
 
 	// Checksum length greater than block size could happen if the table was compressed and
 	// it was opened with an incorrect compression algorithm (or the data was corrupted).
-	if blk.chkLen > len(blk.data) {
+	if blk.chkLen <= 0 || blk.chkLen > readPos-4 {
 		return nil, errors.New("invalid checksum length. Either the data is " +
 			"corrupted or the table options are incorrectly set")
 	}
@@ -612,26 +622,21 @@ func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Bloc
 	// Read checksum and store it
 	readPos -= blk.chkLen
 	blk.checksum = blk.data[readPos : readPos+blk.chkLen]
-	// Move back and read numEntries in the block.
-	readPos -= 4
-	numEntries := int(y.BytesToU32(blk.data[readPos : readPos+4]))
-	entriesIndexStart := readPos - (numEntries * 4)
-	entriesIndexEnd := entriesIndexStart + numEntries*4
-
-	blk.entryOffsets = y.BytesToU32Slice(blk.data[entriesIndexStart:entriesIndexEnd])
-
-	blk.entriesIndexStart = entriesIndexStart
-
-	// Drop checksum and checksum length.
-	// The checksum is calculated for actual data + entry index + index length
-	blk.data = blk.data[:readPos+4]
-
-	// Verify checksum on if checksum verification mode is OnRead on OnStartAndRead.
+	// Verify the bytes including the offset count before using that
+	// count as a slice bound.
+	blk.data = blk.data[:readPos]
 	if t.opt.ChkMode == options.OnBlockRead || t.opt.ChkMode == options.OnTableAndBlockRead {
 		if err = blk.verifyCheckSum(); err != nil {
 			return nil, err
 		}
 	}
+	readPos -= 4
+	numEntries := int(y.BytesToU32(blk.data[readPos:]))
+	if numEntries <= 0 || numEntries > readPos/4 {
+		return nil, errors.New("invalid block entry count")
+	}
+	blk.entriesIndexStart = readPos - numEntries*4
+	blk.entryOffsets = y.BytesToU32Slice(blk.data[blk.entriesIndexStart:readPos])
 
 	blk.incrRef()
 	if useCache && t.opt.BlockCache != nil {
@@ -732,21 +737,17 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 func (t *Table) VerifyChecksum() error {
 	ti := t.fetchIndex()
 	for i := 0; i < ti.OffsetsLength(); i++ {
-		b, err := t.block(i, true)
-		if err != nil {
-			return y.Wrapf(err, "checksum validation failed for table: %s, block: %d, offset:%d",
-				t.Filename(), i, b.offset)
-		}
-		// We should not call incrRef here, because the block already has one ref when created.
-		defer b.decrRef()
-		// OnBlockRead or OnTableAndBlockRead, we don't need to call verify checksum
-		// on block, verification would be done while reading block itself.
-		if !(t.opt.ChkMode == options.OnBlockRead || t.opt.ChkMode == options.OnTableAndBlockRead) {
-			if err = b.verifyCheckSum(); err != nil {
-				return y.Wrapf(err,
-					"checksum validation failed for table: %s, block: %d, offset:%d",
-					t.Filename(), i, b.offset)
+		// Validation must not populate the read cache or pin an entire
+		// table of decrypted and decompressed blocks until the loop returns.
+		b, err := t.block(i, false)
+		if err == nil {
+			if t.opt.ChkMode != options.OnBlockRead && t.opt.ChkMode != options.OnTableAndBlockRead {
+				err = b.verifyCheckSum()
 			}
+			b.decrRef()
+		}
+		if err != nil {
+			return y.Wrapf(err, "checksum validation failed for table: %s, block: %d", t.Filename(), i)
 		}
 	}
 	return nil

@@ -7,6 +7,7 @@ package y
 
 import (
 	stderrors "errors"
+	"fmt"
 	"hash/crc32"
 
 	"github.com/cespare/xxhash/v2"
@@ -31,6 +32,9 @@ func CalculateChecksum(data []byte, ct pb.Checksum_Algorithm) uint64 {
 
 // VerifyChecksum validates the checksum for the data against the given expected checksum.
 func VerifyChecksum(data []byte, expected *pb.Checksum) error {
+	if expected.Algo != pb.Checksum_CRC32C && expected.Algo != pb.Checksum_XXHash64 {
+		return fmt.Errorf("%w: unknown checksum algorithm %d", ErrChecksumMismatch, expected.Algo)
+	}
 	actual := CalculateChecksum(data, expected.Algo)
 	if actual != expected.Sum {
 		return Wrapf(ErrChecksumMismatch, "actual: %d, expected: %d", actual, expected.Sum)

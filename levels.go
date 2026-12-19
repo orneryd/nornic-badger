@@ -147,16 +147,8 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 			}
 			t, err := table.OpenTable(mf, topt)
 			if err != nil {
-				if strings.HasPrefix(err.Error(), "CHECKSUM_MISMATCH:") &&
-					(dk == nil || dk.EncryptionAlgo == pb.EncryptionAlgo_aes) {
-					db.opt.Errorf(err.Error())
-					db.opt.Errorf("Ignoring table %s", mf.Fd.Name())
-					// Do not set rerr. We will continue without this table.
-				} else {
-					// Authenticated files must fail closed even when the first
-					// visible symptom is a checksum mismatch.
-					rerr = y.Wrapf(err, "Opening table: %q", fname)
-				}
+				// Omitting a table would silently publish an incomplete database.
+				rerr = y.Wrapf(err, "Opening table: %q", fname)
 				return
 			}
 

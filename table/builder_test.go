@@ -155,15 +155,19 @@ func TestInvalidCompression(t *testing.T) {
 	opts := Options{BlockSize: 4 << 10, Compression: options.ZSTD}
 	tbl := buildTestTable(t, keyPrefix, 1000, opts)
 	defer func() { require.NoError(t, tbl.DecrRef()) }()
-	mf := tbl.MmapFile
 	t.Run("with correct decompression algo", func(t *testing.T) {
-		_, err := OpenTable(mf, opts)
+		mf, err := z.OpenMmapFile(tbl.Filename(), os.O_RDWR, 0)
 		require.NoError(t, err)
+		opened, err := OpenTable(mf, opts)
+		require.NoError(t, err)
+		require.NoError(t, opened.Close(-1))
 	})
 	t.Run("with incorrect decompression algo", func(t *testing.T) {
 		// Set incorrect compression algorithm.
 		opts.Compression = options.Snappy
-		_, err := OpenTable(mf, opts)
+		mf, err := z.OpenMmapFile(tbl.Filename(), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = OpenTable(mf, opts)
 		require.Error(t, err)
 	})
 }

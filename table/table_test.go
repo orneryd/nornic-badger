@@ -13,7 +13,6 @@ import (
 	"math/rand"
 	"os"
 	"sort"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -666,33 +665,28 @@ func TestTableBigValues(t *testing.T) {
 
 // This test is for verifying checksum failure during table open.
 func TestTableChecksum(t *testing.T) {
-	rand.Seed(time.Now().Unix())
-	// we are going to write random byte at random location in table file.
-	rb := make([]byte, 100)
-	rand.Read(rb)
 	opts := getTestTableOptions()
 	opts.ChkMode = options.OnTableAndBlockRead
-	// When verifying checksum capability, we find it simpler to disable compression
-	// since randomly initializing bytes can kill the compression storage.
 	opts.Compression = options.None
 	tbl := buildTestTable(t, "k", 10000, opts)
 	defer func() { require.NoError(t, tbl.DecrRef()) }()
-	// Write random bytes at location guaranteed to not be in range of
-	// metadata for block. (No particular reason for the value 128,
-	// it just avoids the sensitive block size or other metadata blocks).
-	start := 128
-	n := copy(tbl.Data[start:], rb)
-	require.Equal(t, n, len(rb))
-
-	require.Panics(t, func() {
-		// Either OpenTable will panic on corrupted data or the checksum verification will fail.
-		_, err := OpenTable(tbl.MmapFile, opts)
-		if strings.Contains(err.Error(), "checksum") {
-			panic("checksum mismatch")
-		} else {
-			require.NoError(t, err)
-		}
-	})
+	// The first block is not needed for the final-key probe. Verification
+	// must reject it without dereferencing a block that failed to load.
+	tbl.Data[128] ^= 1
+	require.ErrorContains(t, tbl.VerifyChecksum(), "block: 0")
+	// Open a distinct mapping. A failed OpenTable owns and closes it.
+	file := t.TempDir() + "/000123.sst"
+	for _, at := range []int{128, len(tbl.Data) - 4} {
+		image := bytes.Clone(tbl.Data)
+		image[128] ^= 1
+		image[at] ^= 0x80
+		require.NoError(t, os.WriteFile(file, image, 0600))
+		mf, err := z.OpenMmapFile(file, os.O_RDWR, 0)
+		require.NoError(t, err)
+		opened, err := OpenTable(mf, opts)
+		require.Error(t, err)
+		require.Nil(t, opened)
+	}
 }
 
 var cacheConfig = ristretto.Config[[]byte, *Block]{

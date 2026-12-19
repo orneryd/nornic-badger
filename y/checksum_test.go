@@ -54,3 +54,7 @@ func TestCalculateChecksum_UnsupportedAlgoPanics(t *testing.T) {
 
 	_ = CalculateChecksum([]byte("x"), pb.Checksum_Algorithm(999))
 }
+
+func TestVerifyChecksumUnknownAlgorithmReturnsError(t *testing.T) {
+	require.ErrorIs(t, VerifyChecksum([]byte("row"), &pb.Checksum{Algo: 99}), ErrChecksumMismatch)
+}
