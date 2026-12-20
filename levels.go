@@ -1497,6 +1497,11 @@ func (s *levelsController) runCompactDef(id, l int, cd compactDef) (err error) {
 	}
 
 	timeStart := time.Now()
+	if observer := s.kv.opt.CompactionObserver; observer != nil {
+		defer func() {
+			observer(cd.thisLevel.level, time.Since(timeStart), err)
+		}()
+	}
 
 	thisLevel := cd.thisLevel
 	nextLevel := cd.nextLevel
