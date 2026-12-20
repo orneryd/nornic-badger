@@ -98,6 +98,8 @@ type Table struct {
 	_index *fb.TableIndex // Nil if encryption is enabled. Use fetchIndex to access.
 	_cheap *cheapIndex
 	ref    atomic.Int32 // For file garbage collection
+	// Immutable SSTs need their key-family accounting decoded only once.
+	familySizes atomic.Pointer[[]FirstByteSize]
 
 	// The following are initialized once and const.
 	smallest, biggest []byte // Smallest and largest keys (with timestamps).
