@@ -48,6 +48,10 @@ type Options struct {
 	CompressionSelector func() options.CompressionType          `json:"-"`
 	InMemory            bool
 	MetricsEnabled      bool
+	// CompactionObserver is called once after each attempted SST compaction.
+	// The level is the source level. It runs on the compaction goroutine and
+	// should return promptly; nil disables observation.
+	CompactionObserver func(level int, duration time.Duration, err error) `json:"-"`
 	// Sets the Stream.numGo field
 	NumGoroutines int
 
@@ -442,6 +446,13 @@ func (opt Options) WithReadOnly(val bool) Options {
 // Default value is set to true
 func (opt Options) WithMetricsEnabled(val bool) Options {
 	opt.MetricsEnabled = val
+	return opt
+}
+
+// WithCompactionObserver returns a new Options value that reports completed
+// SST compaction attempts. The callback runs synchronously on a compactor.
+func (opt Options) WithCompactionObserver(observer func(level int, duration time.Duration, err error)) Options {
+	opt.CompactionObserver = observer
 	return opt
 }
 
