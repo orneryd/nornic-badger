@@ -105,7 +105,7 @@ func TestColumnarPhysicalBlockBytes(t *testing.T) {
 		restored, e := decompressColumnarBlock(encoded)
 		require.NoError(t, e)
 		require.Equal(t, raw, restored)
-		require.LessOrEqual(t, len(encoded), maxEncodedLen(options.NornicColumnar, len(raw)))
+		require.LessOrEqual(t, len(encoded), max(len(raw), y.ZSTDCompressBound(len(raw)))+1)
 		// A new write policy must still read the earlier raw/Zstd/column-Zstd
 		// block modes, including checksum and original entry offsets.
 		zstd, e := y.ZSTDCompress(nil, raw, 1)
@@ -138,7 +138,7 @@ func columnarTestBlock(t *testing.T) []byte {
 		builder.Add(y.KeyWithTs([]byte(fmt.Sprintf("key/%04d", i)), uint64(i)), y.ValueStruct{Value: bytes.Repeat([]byte{byte(i)}, 100)}, 0)
 	}
 	builder.finishBlock()
-	return builder.blockList[0].data[:builder.blockList[0].end]
+	return bytes.Clone(builder.blockList[0].data[:builder.blockList[0].end])
 }
 
 // columnarFrameHeader returns a Zstd frame header without block data. When size

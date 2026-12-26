@@ -74,8 +74,6 @@ type Options struct {
 	BlockCache *ristretto.Cache[[]byte, *Block]
 	IndexCache *ristretto.Cache[uint64, *fb.TableIndex]
 
-	AllocPool *z.AllocatorPool
-
 	// ZSTDCompressionLevel is the ZSTD compression level used for compressing blocks.
 	ZSTDCompressionLevel int
 }
@@ -271,8 +269,7 @@ func CreateTable(fname string, builder *Builder) (*Table, error) {
 	if err := y.ReserveMappedSpace(mf.Fd, 0, int64(bd.Size)); err != nil {
 		return nil, errors.Join(err, mf.Delete())
 	}
-	written := bd.Copy(mf.Data)
-	y.AssertTrue(written == len(mf.Data))
+	builder.copyOut(bd, mf.Data) // Syncing and opening the file needs nothing of the builder.
 	if err := z.Msync(mf.Data); err != nil {
 		return nil, errors.Join(fmt.Errorf("while calling msync on %s: %w", fname, err), mf.Delete())
 	}
