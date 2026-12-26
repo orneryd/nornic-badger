@@ -120,7 +120,7 @@ const maxAllocatorInitialSz = 256 << 20
 
 // NewTableBuilder makes a new TableBuilder.
 func NewTableBuilder(opts Options) *Builder {
-	sz := 2 * int(opts.TableSize)
+	sz := int(opts.TableSize)
 	if sz > maxAllocatorInitialSz {
 		sz = maxAllocatorInitialSz
 	}

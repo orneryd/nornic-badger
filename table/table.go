@@ -554,8 +554,15 @@ func (t *Table) block(idx int, useCache bool) (*Block, error) {
 }
 
 func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Block, error) {
+	return t.readBlockWithIndex(idx, useCache, scratch, spare, t.fetchIndex())
+}
+
+// readBlockWithIndex lets a full-table verifier use one pinned index image
+// throughout its scan. Ristretto can evict an encrypted index between two
+// adjacent blocks, so fetching it afresh repeatedly decrypts the same bytes.
+func (t *Table) readBlockWithIndex(idx int, useCache bool, scratch, spare *[]byte, index *fb.TableIndex) (*Block, error) {
 	y.AssertTruef(idx >= 0, "idx=%d", idx)
-	if idx >= t.offsetsLength() {
+	if idx >= index.OffsetsLength() {
 		return nil, errors.New("block out of index")
 	}
 	if t.opt.BlockCache != nil {
@@ -572,7 +579,7 @@ func (t *Table) readBlock(idx int, useCache bool, scratch, spare *[]byte) (*Bloc
 	}
 
 	var ko fb.BlockOffset
-	y.AssertTrue(t.offsets(&ko, idx))
+	y.AssertTrue(index.Offsets(&ko, idx))
 	blk := &Block{offset: int(ko.Offset())}
 	blk.ref.Store(1)
 	defer blk.decrRef() // Deal with any errors, where blk would not be returned.
@@ -738,15 +745,24 @@ func (t *Table) readTableIndex() (*fb.TableIndex, error) {
 // OpenTable() function. This function is also called inside levelsController.VerifyChecksum().
 func (t *Table) VerifyChecksum() error {
 	ti := t.fetchIndex()
+	// Table verification visits every block exactly once. Reuse the same
+	// bounded private buffers as a sequential uncached reader instead of
+	// allocating a decryption and Snappy output for every block. A block
+	// still releases its bytes normally when another reader owns it.
+	var decryptScratch, decodedSpare []byte
+	defer func() { z.Free(decodedSpare) }()
 	for i := 0; i < ti.OffsetsLength(); i++ {
 		// Validation must not populate the read cache or pin an entire
 		// table of decrypted and decompressed blocks until the loop returns.
-		b, err := t.block(i, false)
+		b, err := t.readBlockWithIndex(i, false, &decryptScratch, &decodedSpare, ti)
 		if err == nil {
 			if t.opt.ChkMode != options.OnBlockRead && t.opt.ChkMode != options.OnTableAndBlockRead {
 				err = b.verifyCheckSum()
 			}
-			b.decrRef()
+			if spare := b.release(true); spare != nil {
+				z.Free(decodedSpare)
+				decodedSpare = spare
+			}
 		}
 		if err != nil {
 			return y.Wrapf(err, "checksum validation failed for table: %s, block: %d", t.Filename(), i)
