@@ -891,7 +891,6 @@ func (s *levelsController) subcompact(it y.Iterator, kr keyRange, cd compactDef,
 		// called Add() at least once, and builder is not Empty().
 		if builder.Empty() {
 			// Cleanup builder resources:
-			builder.Finish()
 			builder.Close()
 			continue
 		}

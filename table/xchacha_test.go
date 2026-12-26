@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/dgraph-io/badger/v4/pb"
-	"github.com/dgraph-io/ristretto/v2/z"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -20,8 +19,7 @@ func TestXChaChaTableCipherAuthenticatesBlocks(t *testing.T) {
 		Data:           bytes.Repeat([]byte{0x81}, chacha20poly1305.KeySize),
 		EncryptionAlgo: pb.EncryptionAlgo_xchacha20_poly1305,
 	}
-	builder := &Builder{alloc: z.NewAllocator(1024, "xchacha-test"), opts: &Options{DataKey: key}}
-	defer builder.alloc.Release()
+	builder := &Builder{opts: &Options{DataKey: key}}
 	plain := []byte("table index and block data")
 	encoded, err := builder.encrypt(plain, encryptedDataBlock, 0)
 	require.NoError(t, err)
@@ -62,8 +60,7 @@ func TestXChaChaWholeTableReplayBoundary(t *testing.T) {
 		Data:           bytes.Repeat([]byte{0x83}, chacha20poly1305.KeySize),
 		EncryptionAlgo: pb.EncryptionAlgo_xchacha20_poly1305,
 	}
-	builder := &Builder{alloc: z.NewAllocator(1024, "xchacha-replay-test"), opts: &Options{DataKey: key}}
-	defer builder.alloc.Release()
+	builder := &Builder{opts: &Options{DataKey: key}}
 	encoded, err := builder.encrypt([]byte("old valid block"), encryptedDataBlock, 0)
 	require.NoError(t, err)
 	// SST file identity is not bound to the tag, and the manifest is not

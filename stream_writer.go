@@ -474,7 +474,6 @@ func (w *sortedWriter) Done() error {
 func (w *sortedWriter) createTable(builder *table.Builder) error {
 	defer builder.Close()
 	if builder.Empty() {
-		builder.Finish()
 		return nil
 	}
 

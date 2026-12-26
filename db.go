@@ -135,7 +135,6 @@ type DB struct {
 	registry   *KeyRegistry
 	blockCache *ristretto.Cache[[]byte, *table.Block]
 	indexCache *ristretto.Cache[uint64, *fb.TableIndex]
-	allocPool  *z.AllocatorPool
 }
 
 const (
@@ -250,10 +249,6 @@ func Open(opt Options) (*DB, error) {
 		}
 	}()
 
-	// Keep one idle arena for serial flushes. Each idle builder can retain
-	// hundreds of MiB, and continued traffic delays pool trimming.
-	// Concurrent compactions can still acquire independent arenas.
-	const idleTableBuilders = 1
 	db := &DB{
 		imm:              make([]*memTable, 0, opt.NumMemtables),
 		writeCh:          make(chan *request, kvWriteChCapacity),
@@ -263,7 +258,6 @@ func Open(opt Options) (*DB, error) {
 		valueDirGuard:    valueDirLockGuard,
 		orc:              newOracle(opt),
 		pub:              newPublisher(),
-		allocPool:        z.NewAllocatorPool(idleTableBuilders),
 		bannedNamespaces: &lockedKeys{keys: make(map[uint64]struct{})},
 		threshold:        initVlogThreshold(&opt),
 	}
@@ -574,8 +568,6 @@ func (db *DB) IsClosed() bool {
 }
 
 func (db *DB) close() (err error) {
-	defer db.allocPool.Release()
-
 	db.opt.Debugf("Closing database")
 	db.opt.Infof("Lifetime L0 stalled for: %s\n", time.Duration(db.lc.l0stallsMs.Load()))
 
@@ -1221,7 +1213,6 @@ func (db *DB) handleMemTableFlush(mt *memTable, dropPrefixes [][]byte) error {
 	// added to the builder. This can happen when drop prefix is set and all
 	// the items are skipped.
 	if builder.Empty() {
-		builder.Finish()
 		return nil
 	}
 
