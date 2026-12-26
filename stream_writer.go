@@ -323,6 +323,10 @@ func (sw *StreamWriter) Cancel() {
 	for _, writer := range sw.writers {
 		if writer != nil {
 			writer.closer.Wait()
+			// The table that this writer has begun will not be written.
+			if writer.builder != nil {
+				writer.builder.Close()
+			}
 		}
 	}
 
