@@ -216,10 +216,7 @@ func NewTableBuilder(opts Options) *Builder {
 		return b
 	}
 
-	count := 2 * runtime.NumCPU()
-	if b.opts.Compression == options.NornicColumnar {
-		count = 2 * runtime.GOMAXPROCS(0)
-	}
+	count := 2 * min(runtime.GOMAXPROCS(0), runtime.NumCPU()) // Either can be the limit.
 	b.blockChan = make(chan *bblock, count*2)
 
 	b.wg.Add(count)

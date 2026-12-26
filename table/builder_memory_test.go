@@ -518,6 +518,25 @@ func TestCloseBuilder(t *testing.T) {
 	})
 }
 
+// A builder that encodes has two goroutines for each processor that the process can use,
+// whether GOMAXPROCS or the machine sets the limit.
+func TestBuilderGoroutinesFollowProcessors(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for _, limit := range []int{1, 4 * runtime.NumCPU()} {
+		runtime.GOMAXPROCS(limit)
+		forEachTableKind(func(kind tableKind) {
+			b := NewTableBuilder(kind.options(t))
+			want := 2 * min(limit, runtime.NumCPU())
+			if b.storesRawBlocks() {
+				want = 0
+			}
+			requireBuilderGoroutines(t, want)
+			b.Close()
+			requireBuilderGoroutines(t, 0)
+		})
+	}
+}
+
 // BenchmarkBuilderTable builds tables of 4 MiB input one after the other, like a compaction.
 // Sixteen tables of different values take turns.
 func BenchmarkBuilderTable(b *testing.B) {
